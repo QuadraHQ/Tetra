@@ -13,18 +13,27 @@ use crate::{device, log, splash};
 const MONO_FONT: &str = "fonts/BuilderMono-Regular.otf";
 const FALLBACK_MONO_FONTS: &[&str] = &["/usr/share/fonts/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"];
 const BACKGROUND: [u8; 3] = [0x12, 0x10, 0x18];
+const SCREEN_CELLS: (usize, usize) = (80, 60);
+const BAR_REST_OPACITY: f32 = 0.55;
+const BAR_HEIGHT: f32 = 0.6;
 const CELL_ASPECT: f32 = 2.2;
 const SCREEN_FILL: f32 = 0.82;
 const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(2);
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
+static PROGRESS: Mutex<Option<f32>> = Mutex::new(None);
 static SHOWING: AtomicBool = AtomicBool::new(true);
 static RELEASED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static WAKER: OnceLock<EventLoopProxy<()>> = OnceLock::new();
 
 pub fn set_status(text: &str) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
+}
+
+pub fn set_progress(fraction: f32) {
+    let mut progress = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    *progress = Some(progress.map_or(fraction, |shown| shown.max(fraction)));
 }
 
 pub fn showing() -> bool {
@@ -63,6 +72,10 @@ fn mono_font() -> Option<FontVec> {
         .into_iter()
         .chain(FALLBACK_MONO_FONTS.iter().map(std::path::PathBuf::from))
         .find_map(|path| std::fs::read(path).ok().and_then(|bytes| FontVec::try_from_vec(bytes).ok()))
+}
+
+fn blend(color: [u8; 3], opacity: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (BACKGROUND[i] as f32 + (color[i] as f32 - BACKGROUND[i] as f32) * opacity.min(1.0)) as u8)
 }
 
 struct Glyph {
@@ -127,7 +140,8 @@ impl LoadingScreen {
         }
         let angle = self.started.elapsed().as_secs_f32() / splash::SECONDS_PER_TURN * std::f32::consts::TAU;
         let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let rows = splash::cells(angle, &status);
+        let progress = *PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = splash::screen(angle, &status, progress, SCREEN_CELLS, true);
         let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
         let fit_width = size.width as f32 * SCREEN_FILL / columns;
         let fit_height = size.height as f32 * SCREEN_FILL / rows.len().max(1) as f32 / CELL_ASPECT;
@@ -143,6 +157,19 @@ impl LoadingScreen {
         for (row_index, row) in rows.iter().enumerate() {
             let origin_x = (size.width as f32 - cell_size.0 * row.len() as f32) / 2.0;
             for (column, &(ch, color)) in row.iter().enumerate() {
+                let Some(color) = color else { continue };
+                if ch == splash::BAR_FILLED || ch == splash::BAR_REST {
+                    let opacity = if ch == splash::BAR_FILLED { 1.0 } else { BAR_REST_OPACITY };
+                    let left = origin_x + column as f32 * cell_size.0;
+                    let top = origin_y + (row_index as f32 + (1.0 - BAR_HEIGHT) / 2.0) * cell_size.1;
+                    let (right, bottom) = (left + cell_size.0, top + cell_size.1 * BAR_HEIGHT);
+                    for y in top as u32..(bottom as u32).min(size.height) {
+                        for x in left as u32..(right as u32).min(size.width) {
+                            pixels[(y * size.width + x) as usize] = pack(blend(color, opacity));
+                        }
+                    }
+                    continue;
+                }
                 if ch == ' ' {
                     continue;
                 }
@@ -158,9 +185,7 @@ impl LoadingScreen {
                     if x < 0 || y < 0 || x as u32 >= size.width || y as u32 >= size.height {
                         continue;
                     }
-                    let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * c.min(1.0)) as u8;
-                    let blended = [mix(BACKGROUND[0], color[0]), mix(BACKGROUND[1], color[1]), mix(BACKGROUND[2], color[2])];
-                    pixels[(y as u32 * size.width + x as u32) as usize] = pack(blended);
+                    pixels[(y as u32 * size.width + x as u32) as usize] = pack(blend(color, c));
                 }
             }
         }

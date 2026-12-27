@@ -275,7 +275,7 @@ unsafe fn start_session(runtime: &Runtime, gipa: usize, instance: vk::Instance, 
         swapchains: None,
         overlay: runtime.instance.system_properties(runtime.system).ok()
             .filter(|properties| properties.graphics_properties.max_layer_count >= 2)
-            .map(|_| overlay::Overlay::new(overlay::GpuSensors::for_vulkan_device(&loaded_instance, physical))),
+            .map(|_| overlay::Overlay::new(crate::overlay::gpu::GpuSensors::for_vulkan_device(&loaded_instance, physical))),
         running: false,
         frame: None,
         events: xr::EventDataBuffer::new(),
@@ -562,9 +562,10 @@ impl Session {
             swapchain.handle.wait_image(xr::Duration::INFINITE)?;
             *target = swapchain.images[index as usize];
         }
-        let upload = match self.overlay.as_mut().map(|overlay| overlay.prepare(&self.session, self.vulkan_device, frame.head_pose, overlay::FrameInfo {
-            display_period: frame.display_period,
-            eye_size,
+        let upload = match self.overlay.as_mut().map(|overlay| overlay.prepare(&self.session, self.vulkan_device, frame.head_pose, crate::overlay::telemetry::FrameInfo {
+            refresh_rate: (frame.display_period.as_nanos() > 0).then(|| 1e9 / frame.display_period.as_nanos() as f64),
+            picture_size: eye_size,
+            headset: true,
         }, slot)) {
             Some(Ok(upload)) => upload,
             Some(Err(error)) => {

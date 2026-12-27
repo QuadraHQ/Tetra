@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use openxr as xr;
-
 use crate::launcher::OverlaySettings;
 use crate::metrics::ProcessUsage;
 
@@ -14,8 +12,9 @@ const SLOW_FRAME_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub struct FrameInfo {
-    pub display_period: xr::Duration,
-    pub eye_size: (u32, u32),
+    pub refresh_rate: Option<f64>,
+    pub picture_size: (u32, u32),
+    pub headset: bool,
 }
 
 #[derive(Default)]
@@ -31,7 +30,8 @@ pub struct Metrics {
     pub process_vram: bool,
     pub gpu_temperature: Option<f64>,
     pub refresh_rate: Option<f64>,
-    pub eye_size: Option<(u32, u32)>,
+    pub picture_size: Option<(u32, u32)>,
+    pub headset: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -119,8 +119,9 @@ impl Telemetry {
             frame_time,
             cpu,
             ram,
-            refresh_rate: (info.display_period.as_nanos() > 0).then(|| 1e9 / info.display_period.as_nanos() as f64),
-            eye_size: Some(info.eye_size),
+            refresh_rate: info.refresh_rate,
+            picture_size: Some(info.picture_size),
+            headset: info.headset,
             ..Metrics::default()
         };
         if settings.enabled && settings.slow_frame && !self.timings.is_empty() {

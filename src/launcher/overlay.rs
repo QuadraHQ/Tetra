@@ -22,6 +22,7 @@ pub struct OverlaySettings {
     graph_history: usize,
     visibility: usize,
     position: usize,
+    edge: usize,
     size: usize,
     glance_depth: usize,
 }
@@ -47,6 +48,7 @@ impl Default for OverlaySettings {
             graph_history: 1,
             visibility: 0,
             position: 0,
+            edge: 0,
             size: 1,
             glance_depth: 1,
         }
@@ -54,7 +56,7 @@ impl Default for OverlaySettings {
 }
 
 const OPTIONS: &[Setting<OverlaySettings>] = &[
-    toggle("enabled", "enabled", "show the performance panel in the headset", |s| &mut s.enabled),
+    toggle("enabled", "enabled", "show the performance panel, on the desktop and in the headset", |s| &mut s.enabled),
     toggle("fps", "fps", "frames shown each second", |s| &mut s.fps),
     toggle("fps_graph", "fps graph", "frame rate over time", |s| &mut s.fps_graph),
     toggle("frame_time", "frame time", "average time to make one frame", |s| &mut s.frame_time),
@@ -65,12 +67,13 @@ const OPTIONS: &[Setting<OverlaySettings>] = &[
     toggle("gpu", "gpu load", "graphics card load", |s| &mut s.gpu),
     toggle("vram", "gpu vram", "graphics memory in use", |s| &mut s.vram),
     toggle("gpu_temperature", "gpu temperature", "graphics card temperature", |s| &mut s.gpu_temperature),
-    toggle("refresh_rate", "headset refresh", "refresh rate the headset runs at", |s| &mut s.refresh_rate),
-    toggle("eye_resolution", "eye resolution", "resolution of each eye", |s| &mut s.eye_resolution),
+    toggle("refresh_rate", "refresh rate", "refresh rate of the monitor or headset", |s| &mut s.refresh_rate),
+    toggle("eye_resolution", "resolution", "resolution of the window, or of each eye", |s| &mut s.eye_resolution),
     choice("graph_history", "graph history", "how far back the graphs go", |s| &mut s.graph_history, &["10s", "30s", "60s"]),
-    choice("visibility", "visibility", "show the panel when you look down, or always", |s| &mut s.visibility, &["look down", "always"]),
-    choice("glance_depth", "look angle", "how far down you look to see the panel", |s| &mut s.glance_depth, &["shallow", "normal", "deep"]),
+    choice("visibility", "visibility", "in the headset, show the panel when you look down, or always", |s| &mut s.visibility, &["look down", "always"]),
+    choice("glance_depth", "look angle", "in the headset, how far down you look to see the panel", |s| &mut s.glance_depth, &["shallow", "normal", "deep"]),
     choice("position", "position", "which side the panel sits on", |s| &mut s.position, &["left", "center", "right"]),
+    choice("edge", "desktop edge", "on the desktop, the edge of the window the panel sits at", |s| &mut s.edge, &["bottom", "top"]),
     choice("size", "size", "size of the panel", |s| &mut s.size, &["small", "medium", "large"]),
     toggle("transparent", "transparent", "see the game through the panel", |s| &mut s.transparent),
     toggle("logo", "quadra logo", "show the quadra logo on the panel", |s| &mut s.logo),
@@ -107,6 +110,14 @@ impl OverlaySettings {
 
     pub fn horizontal_offset(self) -> f32 {
         [-0.24, 0.0, 0.24][self.position]
+    }
+
+    pub fn horizontal_fraction(self) -> f32 {
+        [0.0, 0.5, 1.0][self.position]
+    }
+
+    pub fn at_top(self) -> bool {
+        self.edge == 1
     }
 
     pub fn scale(self) -> f32 {

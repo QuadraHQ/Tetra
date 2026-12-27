@@ -9,7 +9,7 @@ use crate::log;
 const CLIENT_SETTINGS_URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/GoogleAndroidApp";
 pub const APPLICATION_NAME: &str = "GoogleAndroidApp";
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
@@ -48,6 +48,17 @@ const USAGE_STATISTICS: [&str; 5] = [
     "DFIntHttp2StatsHundredthsPercent",
 ];
 
+const MODEL_DETAIL_DISTANCES: [&str; 4] = [
+    "DFIntCSGLevelOfDetailSwitchingDistance",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL12",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL23",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL34",
+];
+
+pub fn is_flag_name(name: &str) -> bool {
+    FLAG_PREFIXES.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix))
+}
+
 fn chosen_flags(settings: Settings) -> Vec<(&'static str, String)> {
     let mut flags = Vec::new();
     let mut set = |name, value: &dyn std::fmt::Display| flags.push((name, value.to_string()));
@@ -73,6 +84,23 @@ fn chosen_flags(settings: Settings) -> Vec<(&'static str, String)> {
     if settings.skipped_texture_levels() > 0 {
         set("FIntDebugTextureManagerSkipMips", &settings.skipped_texture_levels());
     }
+    if let Some(distances) = settings.model_detail_distances() {
+        for (name, distance) in MODEL_DETAIL_DISTANCES.into_iter().zip(distances) {
+            set(name, &distance);
+        }
+    }
+    if let Some(level) = settings.fixed_quality() {
+        set("DFIntDebugFRMQualityLevelOverride", &level);
+    }
+    if !settings.lighting_updates {
+        set("DFFlagDebugPauseVoxelizer", &"True");
+    }
+    if settings.gray_sky {
+        set("FFlagDebugSkyGray", &"True");
+    }
+    if !settings.system_scaling {
+        set("DFFlagDisableDPIScale", &"True");
+    }
     if !settings.usage_stats {
         set("DFFlagDisableFastLogTelemetry", &"True");
         for name in USAGE_STATISTICS {
@@ -88,8 +116,7 @@ fn parse_flags(text: &str) -> Result<Vec<(String, String)>> {
     flags
         .iter()
         .map(|(name, value)| {
-            let known = FLAG_PREFIXES.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix));
-            anyhow::ensure!(known, "{name} is not a Roblox flag name");
+            anyhow::ensure!(is_flag_name(name), "{name} is not a Roblox flag name");
             let value = match value {
                 serde_json::Value::Bool(true) => "True".to_owned(),
                 serde_json::Value::Bool(false) => "False".to_owned(),
@@ -117,8 +144,14 @@ fn flags_file() -> Vec<(String, String)> {
     }
 }
 
+fn custom_flags() -> Vec<(String, String)> {
+    let mut flags = crate::launcher::Advanced::load().fast_flags();
+    flags.extend(flags_file());
+    flags
+}
+
 pub fn local_overrides(vr_active: bool) -> String {
-    overrides(vr_active, crate::launcher::live(), if cfg!(test) { Vec::new() } else { flags_file() })
+    overrides(vr_active, crate::launcher::live(), if cfg!(test) { Vec::new() } else { custom_flags() })
 }
 
 fn overrides(vr_active: bool, settings: Settings, custom: Vec<(String, String)>) -> String {

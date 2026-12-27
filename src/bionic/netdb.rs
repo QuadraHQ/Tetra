@@ -15,12 +15,37 @@ struct BionicAddrinfo {
     next: *mut BionicAddrinfo,
 }
 
+const TELEMETRY_HOSTS: [&str; 9] = [
+    "client-telemetry.roblox.com",
+    "ephemeralcounters.api.roblox.com",
+    "metrics.roblox.com",
+    "tracing.roblox.com",
+    "ncs.roblox.com",
+    "gold.roblox.com",
+    "abtesting.roblox.com",
+    "upload.crashes.roblox.com",
+    "upload.crashes.rbxinfra.com",
+];
+
+fn is_telemetry(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    TELEMETRY_HOSTS.iter().any(|blocked| host.eq_ignore_ascii_case(blocked))
+}
+
 unsafe extern "C" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
     hints: *const BionicAddrinfo,
     result: *mut *mut BionicAddrinfo,
 ) -> c_int {
+    if !node.is_null()
+        && let Ok(host) = unsafe { std::ffi::CStr::from_ptr(node) }.to_str()
+        && is_telemetry(host)
+        && crate::launcher::live().block_telemetry
+    {
+        crate::log!("network: blocked {host}");
+        return libc::EAI_NONAME;
+    }
     let mut host_hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     let hints_ptr = match unsafe { hints.as_ref() } {
         Some(h) => {
@@ -88,4 +113,17 @@ pub fn register(table: &mut HashMap<&'static str, usize>) {
         "getaddrinfo" => getaddrinfo,
         "freeaddrinfo" => freeaddrinfo,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_statistics_servers_count_as_telemetry() {
+        assert!(is_telemetry("Client-Telemetry.roblox.com."));
+        for needed in ["apis.roblox.com", "roblox.com", "clientsettingscdn.roblox.com", "not-metrics.roblox.com"] {
+            assert!(!is_telemetry(needed), "{needed}");
+        }
+    }
 }

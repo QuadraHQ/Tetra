@@ -1,11 +1,15 @@
+mod advanced;
 mod field;
+mod in_game;
 mod overlay;
+mod playtime;
 mod process;
 mod settings;
 mod view;
 
+pub use advanced::Advanced;
 pub use overlay::OverlaySettings;
-pub use settings::{Mirror, Settings, Vsync, flags_path, live};
+pub use settings::{Mirror, PreferredGpu, Settings, Vsync, flags_path, live};
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -15,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
 };
 use std::time::{Duration, Instant};
 
@@ -22,44 +27,77 @@ use anyhow::{Context, Result, ensure};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::device;
+use crate::install::Installed;
+use advanced::TEXT_SETTINGS;
+use in_game::InGame;
 use settings::{PRESETS, SECTIONS};
 
 const CHILD_ENV: &str = "TETRA_LAUNCHER_CHILD";
 const MAX_LOG_LINES: usize = 500;
 const FRAME_INTERVAL: Duration = Duration::from_millis(65);
+const INSTALL_SOURCES: [(&str, &str); 2] = [
+    ("download it", "get the latest roblox from google play through quadra's manifest server"),
+    ("use my own apks", "a roblox file or folder you already have. it must be the x86_64 version"),
+];
 const STOP_GRACE: Duration = Duration::from_secs(5);
+pub const VR_WARNING: &str = "VR is EXPERIMENTAL and may be buggy";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Launch,
+    Install,
     Presets,
     Section(usize),
     Overlay,
+    InGame,
+    Advanced,
+    ClearCache,
     ClearData,
     Quit,
 }
 
-const ACTIONS: [Action; 10] = [
+pub const ALL_DATA: &[&str] = &["files", "cache", "external", "shared_prefs"];
+pub const CACHE: &[&str] = &["cache"];
+
+pub enum Start {
+    Menu,
+    Roblox(Option<i64>),
+}
+
+const ACTIONS: [Action; 16] = [
     Action::Launch,
+    Action::Install,
     Action::Presets,
     Action::Section(0),
     Action::Section(1),
     Action::Section(2),
-    Action::Section(3),
+    Action::InGame,
     Action::Overlay,
+    Action::Section(3),
     Action::Section(4),
+    Action::Section(5),
+    Action::Section(6),
+    Action::Advanced,
+    Action::ClearCache,
     Action::ClearData,
     Action::Quit,
 ];
 
 impl Action {
-    fn label(self, running: bool) -> &'static str {
+    fn label(self, app: &Launcher) -> &'static str {
         match self {
-            Self::Launch if running => "stop",
+            Self::Launch if app.running(JobKind::Roblox) => "stop",
             Self::Launch => "launch",
+            Self::Install if app.running(JobKind::Install) => "cancel install",
+            Self::Install if app.installed.is_none() => "install roblox",
+            Self::Install if app.roblox_update => "update roblox",
+            Self::Install => "check roblox",
             Self::Presets => "presets",
             Self::Section(index) => SECTIONS[index].title,
             Self::Overlay => "overlay",
+            Self::InGame => "in game",
+            Self::Advanced => "advanced",
+            Self::ClearCache => "clear cache",
             Self::ClearData => "clear data",
             Self::Quit => "quit",
         }
@@ -82,6 +120,8 @@ fn on_off(enabled: bool) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Roblox,
+    Install,
+    ClearCache,
     ClearData,
 }
 
@@ -89,6 +129,8 @@ impl JobKind {
     fn command(self) -> &'static str {
         match self {
             Self::Roblox => "run",
+            Self::Install => "install",
+            Self::ClearCache => "launcher-clear-cache",
             Self::ClearData => "launcher-clear-data",
         }
     }
@@ -96,6 +138,8 @@ impl JobKind {
     fn initial_status(self) -> &'static str {
         match self {
             Self::Roblox => "Starting Roblox",
+            Self::Install => "Installing Roblox",
+            Self::ClearCache => "Clearing the Roblox cache",
             Self::ClearData => "Clearing Roblox data",
         }
     }
@@ -103,7 +147,16 @@ impl JobKind {
     fn completion(self) -> &'static str {
         match self {
             Self::Roblox => "Roblox closed",
+            Self::Install => "Roblox is ready to launch",
+            Self::ClearCache => "Roblox cache cleared",
             Self::ClearData => "Local Roblox data cleared",
+        }
+    }
+
+    fn stopped(self) -> &'static str {
+        match self {
+            Self::Install => "Install cancelled",
+            _ => "Roblox stopped",
         }
     }
 }
@@ -145,9 +198,9 @@ pub fn lock_data(exclusive: bool) -> Result<File> {
     }
 }
 
-pub fn clear_data() -> Result<()> {
+pub fn clear(folders: &[&str]) -> Result<()> {
     let _lock = lock_data(true)?;
-    for name in ["files", "cache", "external", "shared_prefs"] {
+    for name in folders {
         let path = device::data_dir().join(name);
         match fs::remove_dir_all(&path) {
             Ok(()) => crate::log!("cleared {}", path.display()),
@@ -164,12 +217,27 @@ enum Page {
     Presets(usize),
     Section(usize, usize),
     Overlay(usize),
+    InGame(usize),
+    Advanced(usize),
+    EditText(usize),
+    InstallSource(usize),
+    OwnApks,
     ConfirmClear,
     ConfirmStop,
+    ConfirmVr,
 }
 
 struct Launcher {
-    library: Option<PathBuf>,
+    given_library: Option<PathBuf>,
+    installed: Option<Installed>,
+    roblox_update: bool,
+    update_check: Option<Receiver<bool>>,
+    own_apks: String,
+    advanced: Advanced,
+    draft: String,
+    draft_mistake: Option<String>,
+    joining: Option<i64>,
+    loading_screen: bool,
     selected: usize,
     page: Page,
     settings: Settings,
@@ -186,8 +254,23 @@ struct Launcher {
 impl Launcher {
     fn new(library: Option<PathBuf>) -> Self {
         let loaded = Settings::load();
+        let installed = crate::install::current();
+        let ready = match (&library, &installed) {
+            (Some(_), _) => String::from("Ready to launch"),
+            (None, Some(installed)) => format!("Roblox {} is ready to launch", installed.version),
+            (None, None) => String::from("Choose install roblox to get started"),
+        };
         Self {
-            library,
+            given_library: library,
+            installed,
+            roblox_update: false,
+            update_check: None,
+            own_apks: String::new(),
+            advanced: Advanced::load(),
+            draft: String::new(),
+            draft_mistake: None,
+            joining: None,
+            loading_screen: false,
             selected: 0,
             page: Page::Home,
             settings: loaded.as_ref().copied().unwrap_or_default(),
@@ -195,13 +278,38 @@ impl Launcher {
             status: loaded
                 .as_ref()
                 .err()
-                .map_or_else(|| "Ready to launch".into(), |error| format!("{error:#}")),
+                .map_or(ready, |error| format!("{error:#}")),
             failed: loaded.is_err(),
             ready: false,
             progress: None,
             logs: VecDeque::new(),
             problems_only: false,
             scroll: 0,
+        }
+    }
+
+    fn library(&self) -> Option<PathBuf> {
+        self.given_library.clone().or_else(|| Some(crate::install::chosen(self.settings.use_previous_roblox())?.library))
+    }
+
+    fn check_for_roblox_update(&mut self) {
+        if self.given_library.is_some() || self.installed.is_none() || !self.settings.update_check {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || sender.send(crate::install::update_available().unwrap_or(false)));
+        self.update_check = Some(receiver);
+    }
+
+    fn poll_roblox_update(&mut self) {
+        let Some(found) = self.update_check.as_ref().and_then(|check| check.try_recv().ok()) else { return };
+        self.update_check = None;
+        self.roblox_update = found;
+        if found {
+            self.add_log("A newer Roblox is available; choose update roblox");
+            if self.job.is_none() {
+                self.status = "A newer Roblox is available".into();
+            }
         }
     }
 
@@ -239,17 +347,24 @@ impl Launcher {
     }
 
     fn start(&mut self, kind: JobKind) {
+        let library = if kind == JobKind::Roblox { self.library() } else { None };
+        self.start_with(kind, library);
+    }
+
+    fn start_with(&mut self, kind: JobKind, target: Option<PathBuf>) {
         self.page = Page::Home;
         self.ready = false;
+        self.loading_screen = matches!(kind, JobKind::Roblox | JobKind::Install);
         self.failed = false;
         self.progress = None;
         self.scroll = 0;
-        if kind == JobKind::Roblox {
+        if self.loading_screen {
             self.logs.clear();
         }
         self.status = kind.initial_status().into();
         self.add_log(kind.initial_status());
-        match process::Job::start(kind, &self.settings, self.library.as_deref()) {
+        let place = if kind == JobKind::Roblox { self.joining.take() } else { None };
+        match process::Job::start(kind, &self.settings, target.as_deref(), place) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.failure(format!("{error:#}")),
         }
@@ -268,12 +383,22 @@ impl Launcher {
             Ok(None) => self.job = Some(job),
             Ok(Some(exit)) => {
                 self.progress = None;
+                if job.kind == JobKind::Install {
+                    self.installed = crate::install::current();
+                    self.roblox_update &= !exit.success();
+                }
                 if let Some(summary) = job.summary() {
                     self.add_log(&summary);
                 }
+                if job.kind == JobKind::Roblox && self.ready {
+                    match playtime::add(job.elapsed()) {
+                        Ok(played) => self.add_log(&playtime::describe(played)),
+                        Err(error) => self.add_log(&format!("warning: could not save the playtime ({error:#})")),
+                    }
+                }
                 if job.stop_requested() {
-                    self.status = "Roblox stopped".into();
-                    self.add_log("Roblox stopped");
+                    self.status = job.kind.stopped().into();
+                    self.add_log(job.kind.stopped());
                 } else if exit.success() {
                     self.status = job.kind.completion().into();
                     self.add_log(job.kind.completion());
@@ -285,14 +410,15 @@ impl Launcher {
         }
     }
 
-    fn running_roblox(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.kind == JobKind::Roblox)
+    fn running(&self, kind: JobKind) -> bool {
+        self.job.as_ref().is_some_and(|job| job.kind == kind)
     }
 
     fn unavailable(&self, action: Action) -> bool {
         match action {
-            Action::Launch => self.job.is_some() && !self.running_roblox(),
-            Action::ClearData | Action::Quit => self.job.is_some(),
+            Action::Launch => self.job.is_some() && !self.running(JobKind::Roblox),
+            Action::Install => self.given_library.is_some() || (self.job.is_some() && !self.running(JobKind::Install)),
+            Action::ClearCache | Action::ClearData | Action::Quit => self.job.is_some(),
             _ => false,
         }
     }
@@ -306,8 +432,13 @@ impl Launcher {
             Ok(settings) => settings,
             Err(error) => return self.failure(format!("{error:#}")),
         };
+        let before = settings;
         change(&mut settings);
-        match settings.save() {
+        if settings.vr && !before.vr && self.page != Page::ConfirmVr {
+            self.page = Page::ConfirmVr;
+            return;
+        }
+        match apply_outside_the_launcher(before, settings).and_then(|()| settings.save()) {
             Ok(()) => self.settings = settings,
             Err(error) => self.failure(format!("{error:#}")),
         }
@@ -318,11 +449,18 @@ impl Launcher {
             return action == Action::Quit && self.can_quit();
         }
         match action {
-            Action::Launch if self.running_roblox() => self.page = Page::ConfirmStop,
+            Action::Launch if self.running(JobKind::Roblox) => self.page = Page::ConfirmStop,
             Action::Launch => self.start(JobKind::Roblox),
+            Action::Install => match self.job.as_mut() {
+                Some(job) => job.stop(),
+                None => self.page = Page::InstallSource(0),
+            },
             Action::Presets => self.page = Page::Presets(0),
             Action::Section(index) => self.page = Page::Section(index, 0),
             Action::Overlay => self.page = Page::Overlay(0),
+            Action::InGame => self.page = Page::InGame(0),
+            Action::Advanced => self.page = Page::Advanced(0),
+            Action::ClearCache => self.start(JobKind::ClearCache),
             Action::ClearData => self.page = Page::ConfirmClear,
             Action::Quit => return true,
         }
@@ -335,6 +473,13 @@ impl Launcher {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => false,
             _ => return,
         };
+        if self.page == Page::ConfirmVr {
+            if confirmed {
+                self.change_settings(|settings| settings.vr = true);
+            }
+            self.page = SECTIONS.iter().position(|section| section.title == "vr").map_or(Page::Home, |vr| Page::Section(vr, 0));
+            return;
+        }
         let page = std::mem::replace(&mut self.page, Page::Home);
         if !confirmed {
             return;
@@ -347,12 +492,49 @@ impl Launcher {
         }
     }
 
+    fn own_apks_key(&mut self, event: KeyEvent) {
+        match event.code {
+            KeyCode::Esc => self.page = Page::InstallSource(1),
+            KeyCode::Enter if !self.own_apks.trim().is_empty() => self.start_with(JobKind::Install, Some(typed_path(&self.own_apks))),
+            _ => edit(&mut self.own_apks, event),
+        }
+    }
+
+    fn text_key(&mut self, row: usize, event: KeyEvent) {
+        match event.code {
+            KeyCode::Esc => self.page = Page::Advanced(row),
+            KeyCode::Enter => match self.advanced.set(&TEXT_SETTINGS[row], &self.draft) {
+                Ok(()) => self.page = Page::Advanced(row),
+                Err(error) => self.draft_mistake = Some(format!("{error:#}")),
+            },
+            _ => {
+                self.draft_mistake = None;
+                edit(&mut self.draft, event);
+            }
+        }
+    }
+
+    fn edit_text(&mut self, row: usize) {
+        self.draft = self.advanced.text(TEXT_SETTINGS[row].key).to_owned();
+        self.draft_mistake = None;
+        self.page = Page::EditText(row);
+    }
+
+    fn clear_text(&mut self, row: usize) {
+        if let Err(error) = self.advanced.set(&TEXT_SETTINGS[row], "") {
+            self.failure(format!("{error:#}"));
+        }
+    }
+
     fn list_key(&mut self, code: KeyCode) {
         let page = self.page;
-        let (Page::Presets(row) | Page::Section(_, row) | Page::Overlay(row)) = page else { return };
+        let (Page::InstallSource(row) | Page::Presets(row) | Page::Section(_, row) | Page::Overlay(row) | Page::InGame(row) | Page::Advanced(row)) = page else { return };
         let count = match page {
             Page::Presets(_) => PRESETS.len(),
+            Page::InstallSource(_) => INSTALL_SOURCES.len(),
             Page::Section(section, _) => SECTIONS[section].rows.len(),
+            Page::InGame(_) => InGame::options().len(),
+            Page::Advanced(_) => TEXT_SETTINGS.len(),
             _ => OverlaySettings::options().len(),
         };
         let row = match code {
@@ -368,16 +550,25 @@ impl Launcher {
         };
         self.page = match page {
             Page::Presets(_) => Page::Presets(row),
+            Page::InstallSource(_) => Page::InstallSource(row),
             Page::Section(section, _) => Page::Section(section, row),
+            Page::InGame(_) => Page::InGame(row),
+            Page::Advanced(_) => Page::Advanced(row),
             _ => Page::Overlay(row),
         };
         let reset = code == KeyCode::Char('r');
         let backwards = code == KeyCode::Left;
         let change = matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' '));
         match page {
+            Page::InstallSource(_) if code == KeyCode::Enter && row == 0 => self.start(JobKind::Install),
+            Page::InstallSource(_) if code == KeyCode::Enter => self.page = Page::OwnApks,
             Page::Presets(_) if code == KeyCode::Enter => self.change_settings(|settings| *settings = PRESETS[row].applied_to(*settings)),
             Page::Section(section, _) if reset => self.change_settings(|settings| SECTIONS[section].rows[row].reset(settings)),
             Page::Section(section, _) if change => self.change_settings(|settings| SECTIONS[section].rows[row].change(settings, backwards)),
+            Page::InGame(_) if reset => self.change_settings(|settings| InGame::options()[row].reset(&mut settings.in_game)),
+            Page::InGame(_) if change => self.change_settings(|settings| InGame::options()[row].change(&mut settings.in_game, backwards)),
+            Page::Advanced(_) if code == KeyCode::Enter => self.edit_text(row),
+            Page::Advanced(_) if reset => self.clear_text(row),
             Page::Overlay(_) if reset => self.change_settings(|settings| OverlaySettings::options()[row].reset(&mut settings.overlay)),
             Page::Overlay(_) if change => {
                 self.change_settings(|settings| OverlaySettings::options()[row].change(&mut settings.overlay, backwards));
@@ -386,11 +577,25 @@ impl Launcher {
         }
     }
 
+    fn shows_loading_screen(&self) -> bool {
+        self.loading_screen && self.page == Page::Home && self.progress.is_some() && self.job.is_some()
+    }
+
     fn key(&mut self, event: KeyEvent) -> bool {
         let code = event.code;
+        if self.shows_loading_screen() {
+            match (code, self.job.as_mut()) {
+                (KeyCode::Char('s'), Some(job)) => job.stop(),
+                (KeyCode::Esc | KeyCode::Enter, _) => self.loading_screen = false,
+                _ => {}
+            }
+            return false;
+        }
         match self.page {
-            Page::ConfirmClear | Page::ConfirmStop => self.confirm(code),
-            Page::Presets(_) | Page::Section(..) | Page::Overlay(_) => self.list_key(code),
+            Page::ConfirmClear | Page::ConfirmStop | Page::ConfirmVr => self.confirm(code),
+            Page::OwnApks => self.own_apks_key(event),
+            Page::EditText(row) => self.text_key(row, event),
+            Page::InstallSource(_) | Page::Presets(_) | Page::Section(..) | Page::Overlay(_) | Page::InGame(_) | Page::Advanced(_) => self.list_key(code),
             Page::Home => match code {
                 KeyCode::Char('q') => return self.can_quit(),
                 KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => return self.can_quit(),
@@ -412,15 +617,48 @@ impl Launcher {
 
     fn can_quit(&mut self) -> bool {
         if let Some(job) = &self.job {
-            let message = if job.kind == JobKind::Roblox {
-                "Stop Roblox before quitting."
-            } else {
-                "Wait for maintenance to finish before quitting."
+            let message = match job.kind {
+                JobKind::Roblox => "Stop Roblox before quitting.",
+                JobKind::Install => "Cancel the install before quitting.",
+                JobKind::ClearCache | JobKind::ClearData => "Wait for maintenance to finish before quitting.",
             };
             self.add_log(message);
             return false;
         }
         true
+    }
+}
+
+fn edit(text: &mut String, event: KeyEvent) {
+    let control = event.modifiers.contains(KeyModifiers::CONTROL);
+    match event.code {
+        KeyCode::Backspace => drop(text.pop()),
+        KeyCode::Char('u') if control => text.clear(),
+        KeyCode::Char(typed) if !control => text.push(typed),
+        _ => {}
+    }
+}
+
+fn apply_outside_the_launcher(before: Settings, after: Settings) -> Result<()> {
+    if after.menu_entry != before.menu_entry {
+        crate::desktop_entry::set_menu_entry(after.menu_entry)?;
+    }
+    if after.link_handler != before.link_handler {
+        crate::desktop_entry::set_link_handler(after.link_handler)?;
+    }
+    if after.mods_folder && !before.mods_folder {
+        crate::mods::create_folder()?;
+    }
+    Ok(())
+}
+
+fn typed_path(text: &str) -> PathBuf {
+    let text = text.trim();
+    let quoted = ['\'', '"'].iter().find_map(|&quote| text.strip_prefix(quote)?.strip_suffix(quote));
+    let text = quoted.unwrap_or(text);
+    match (text.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(text),
     }
 }
 
@@ -430,7 +668,7 @@ fn wait_for_terminal(timeout: Duration) -> bool {
     terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
-pub fn run(library: Option<PathBuf>) -> Result<()> {
+pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     ensure!(available(), "the launcher requires an interactive terminal");
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -446,21 +684,73 @@ pub fn run(library: Option<PathBuf>) -> Result<()> {
     let _restore = RestoreTerminal;
     let mut terminal = ratatui::try_init()?;
     let mut launcher = Launcher::new(library);
+    launcher.check_for_roblox_update();
+    let played = playtime::total();
+    if !played.is_zero() {
+        launcher.add_log(&playtime::describe(played));
+    }
+    match start_with {
+        Start::Roblox(place) => {
+            launcher.joining = place;
+            launcher.start(JobKind::Roblox);
+        }
+        Start::Menu if launcher.settings.start_roblox && launcher.library().is_some() => launcher.start(JobKind::Roblox),
+        Start::Menu => {}
+    }
     let start = Instant::now();
     let color = std::env::var_os("NO_COLOR").is_none();
     while !stop.load(Ordering::Relaxed) {
         launcher.poll_job();
+        launcher.poll_roblox_update();
         terminal.draw(|frame| view::draw(frame, &launcher, start.elapsed(), color))?;
         if !wait_for_terminal(FRAME_INTERVAL) {
             break;
         }
-        if event::poll(Duration::ZERO)?
-            && let Event::Key(key) = event::read()?
-            && key.kind != KeyEventKind::Release
-            && launcher.key(key)
-        {
-            break;
+        while event::poll(Duration::ZERO)? {
+            if let Event::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+                && launcher.key(key)
+            {
+                return Ok(());
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_or_dropped_path_is_understood() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(typed_path(" ~/Downloads/Roblox.xapk "), home.join("Downloads/Roblox.xapk"));
+        assert_eq!(typed_path("'/tmp/my apks'"), PathBuf::from("/tmp/my apks"));
+        assert_eq!(typed_path("/tmp/it's here"), PathBuf::from("/tmp/it's here"));
+    }
+
+    #[test]
+    fn declining_vr_leaves_it_off() {
+        for declined in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
+            let mut app = Launcher::new(None);
+            app.settings.vr = false;
+            app.page = Page::ConfirmVr;
+            app.key(KeyEvent::new(declined, KeyModifiers::NONE));
+            assert!(!app.settings.vr);
+            assert!(matches!(app.page, Page::Section(section, 0) if SECTIONS[section].title == "vr"));
+        }
+    }
+
+    #[test]
+    fn typing_a_path_never_triggers_shortcuts() {
+        let mut app = Launcher::new(None);
+        app.page = Page::OwnApks;
+        for typed in "/q/e".chars() {
+            assert!(!app.key(KeyEvent::new(KeyCode::Char(typed), KeyModifiers::NONE)));
+        }
+        assert_eq!(app.own_apks, "/q/e");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.page == Page::InstallSource(1));
+    }
 }

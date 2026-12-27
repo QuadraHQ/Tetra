@@ -5,8 +5,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
+use ratatui::style::Color;
 use serde_json::{Map, Value};
 
+use super::in_game::InGame;
 use super::OverlaySettings;
 use super::field::{Setting, choice, toggle};
 
@@ -14,9 +16,23 @@ const RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
-    pub(super) flat: bool,
+    pub(super) vr: bool,
+    pub(super) roblox_version: usize,
     pub(super) menu_transparent: bool,
     pub(super) overlay: OverlaySettings,
+    pub(super) in_game: InGame,
+    pub(super) start_roblox: bool,
+    pub(super) logo: bool,
+    pub(super) rounded: bool,
+    pub(super) compact: bool,
+    pub(super) menu_entry: bool,
+    pub(super) link_handler: bool,
+    pub mods_folder: bool,
+    pub discord: bool,
+    pub block_telemetry: bool,
+    pub gray_sky: bool,
+    pub lighting_updates: bool,
+    pub system_scaling: bool,
     pub update_check: bool,
     pub fullscreen: bool,
     pub gamemode: bool,
@@ -42,14 +58,36 @@ pub struct Settings {
     antialiasing: usize,
     texture_detail: usize,
     theme: usize,
+    gpu: usize,
+    cpu_cores: usize,
+    model_detail: usize,
+    fixed_quality: usize,
+    cursor: usize,
+    font: usize,
+    accent: usize,
+    animation: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            flat: true,
+            vr: false,
+            roblox_version: 0,
             menu_transparent: true,
             overlay: OverlaySettings::default(),
+            in_game: InGame::default(),
+            start_roblox: false,
+            logo: true,
+            rounded: true,
+            compact: false,
+            menu_entry: false,
+            link_handler: false,
+            mods_folder: false,
+            discord: false,
+            block_telemetry: false,
+            gray_sky: false,
+            lighting_updates: true,
+            system_scaling: true,
             update_check: true,
             fullscreen: false,
             gamemode: true,
@@ -75,6 +113,14 @@ impl Default for Settings {
             antialiasing: 0,
             texture_detail: 0,
             theme: 0,
+            gpu: 0,
+            cpu_cores: 0,
+            model_detail: 0,
+            fixed_quality: 0,
+            cursor: 0,
+            font: 0,
+            accent: 0,
+            animation: 0,
         }
     }
 }
@@ -93,21 +139,28 @@ pub enum Mirror {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferredGpu {
+    Integrated,
+    Discrete,
+}
+
 pub(super) struct Section {
     pub title: &'static str,
     pub rows: &'static [Setting<Settings>],
 }
 
-pub(super) const SECTIONS: [Section; 5] = [
+pub(super) const SECTIONS: [Section; 7] = [
     Section {
         title: "display",
         rows: &[
-            toggle("flat", "flat screen", "play on the desktop without a headset", |s| &mut s.flat),
             choice("fps", "frame rate", "display follows the monitor, or the headset in vr", |s| &mut s.fps, &["display", "60", "72", "90", "120", "144", "165", "240", "unlimited"]),
             choice("vsync", "vsync", "off has the lowest lag but can tear", |s| &mut s.vsync, &["auto", "on", "off"]),
             toggle("fullscreen", "fullscreen", "fill the screen at launch", |s| &mut s.fullscreen),
             choice("window_size", "window size", "size of the window at launch", |s| &mut s.window_size, &["1280x720", "1600x900", "1920x1080", "2560x1440"]),
-            choice("background_fps", "background fps", "flat screen limit while another window is in use", |s| &mut s.background_fps, &["full", "60", "30", "15"]),
+            choice("background_fps", "background fps", "desktop limit while another window is in use", |s| &mut s.background_fps, &["full", "60", "30", "15"]),
+            choice("gpu", "graphics card", "which one draws roblox, if you have two", |s| &mut s.gpu, &["automatic", "integrated", "discrete"]),
+            toggle("system_scaling", "system scaling", "let roblox follow the display scale. off keeps its own size", |s| &mut s.system_scaling),
         ],
     },
     Section {
@@ -116,17 +169,28 @@ pub(super) const SECTIONS: [Section; 5] = [
             toggle("gamemode", "gamemode", "ask feral gamemode for full processor speed", |s| &mut s.gamemode),
             choice("memory_limit", "memory limit", "close roblox instead of filling memory. needs systemd", |s| &mut s.memory_limit, &["off", "4 gib", "6 gib", "8 gib", "12 gib", "16 gib"]),
             toggle("background_saver", "background saver", "less processor use while roblox is in the background", |s| &mut s.background_saver),
+            choice("cpu_cores", "processor cores", "the most cores roblox may use", |s| &mut s.cpu_cores, &["all", "2", "4", "6", "8", "12", "16"]),
+            toggle("mangohud", "mangohud", "show the mangohud overlay if it is installed", |s| &mut s.mangohud),
+        ],
+    },
+    Section {
+        title: "graphics",
+        rows: &[
             choice("texture_detail", "texture detail", "lower uses less graphics memory", |s| &mut s.texture_detail, &["full", "reduced", "low"]),
             toggle("grass", "grass", "off draws less in games with grass", |s| &mut s.grass),
             toggle("menu_blur", "menu blur", "blur the game behind the roblox menu", |s| &mut s.menu_blur),
             toggle("dynamic_resolution", "dynamic resolution", "let roblox lower the resolution to keep up. off is sharper", |s| &mut s.dynamic_resolution),
             choice("antialiasing", "antialiasing", "smooth jagged edges. higher costs more", |s| &mut s.antialiasing, &["roblox", "off", "2x", "4x"]),
-            toggle("mangohud", "mangohud", "show the mangohud overlay if it is installed", |s| &mut s.mangohud),
+            choice("model_detail", "model detail", "how far away models keep their detail", |s| &mut s.model_detail, &["roblox", "low", "high", "highest"]),
+            choice("fixed_quality", "fixed quality", "hold one graphics level, from 1 to 21, whatever roblox picks", |s| &mut s.fixed_quality, &["roblox", "1", "3", "6", "10", "14", "18", "21"]),
+            toggle("lighting_updates", "lighting updates", "off freezes some lighting, which is faster but can look wrong", |s| &mut s.lighting_updates),
+            toggle("gray_sky", "gray sky", "replace the sky with plain gray", |s| &mut s.gray_sky),
         ],
     },
     Section {
         title: "vr",
         rows: &[
+            toggle("vr", "vr", "on plays in your headset, off plays on the desktop. experimental", |s| &mut s.vr),
             choice("render_scale", "render scale", "eye resolution. lower is faster and blurrier", |s| &mut s.render_scale, &["50%", "70%", "85%", "100%", "120%", "150%"]),
             choice("mirror", "desktop mirror", "the left eye on the desktop. less leaves more for the headset", |s| &mut s.mirror, &["off", "30 fps", "full"]),
             choice("haptics", "vibration", "controller vibration strength", |s| &mut s.haptics, &["off", "low", "medium", "full"]),
@@ -138,16 +202,35 @@ pub(super) const SECTIONS: [Section; 5] = [
     Section {
         title: "roblox",
         rows: &[
+            choice("roblox_version", "version", "previous goes back if a roblox update causes trouble", |s| &mut s.roblox_version, &["current", "previous"]),
             choice("theme", "theme", "colors of the roblox app", |s| &mut s.theme, &["dark", "light"]),
             toggle("fps_counter", "fps counter", "roblox's own counter in the corner", |s| &mut s.fps_counter),
             toggle("usage_stats", "usage stats", "off stops some of the statistics roblox sends", |s| &mut s.usage_stats),
+            toggle("block_telemetry", "block telemetry", "refuse connections to roblox's statistics and crash servers", |s| &mut s.block_telemetry),
+            toggle("discord", "discord status", "show the game you are playing on discord", |s| &mut s.discord),
             toggle("close_on_leave", "close on leave", "quit when you leave a game", |s| &mut s.close_on_leave),
+        ],
+    },
+    Section {
+        title: "mods",
+        rows: &[
+            choice("cursor", "cursor", "the mouse pointer in games. set the custom file under advanced", |s| &mut s.cursor, &["roblox", "2006", "2013", "purple cross", "dot", "modern", "dark", "neon", "crosshair", "ring", "custom"]),
+            choice("font", "font", "the text in roblox. set the custom file under advanced", |s| &mut s.font, &["roblox", "comic neue", "press start", "bangers", "vt323", "patrick hand", "atkinson", "custom"]),
+            toggle("mods_folder", "mods folder", "use your own files from the mods folder in tetra's config folder", |s| &mut s.mods_folder),
         ],
     },
     Section {
         title: "launcher",
         rows: &[
-            toggle("update_check", "check for updates", "look for a new tetra at launch", |s| &mut s.update_check),
+            toggle("start_roblox", "start roblox", "launch roblox as soon as tetra opens", |s| &mut s.start_roblox),
+            toggle("menu_entry", "app menu entry", "list tetra with your other apps", |s| &mut s.menu_entry),
+            toggle("link_handler", "roblox links", "open the play button on roblox.com with tetra", |s| &mut s.link_handler),
+            choice("accent", "accent", "color of the launcher", |s| &mut s.accent, &["tetra", "ocean", "forest", "sunset", "mono"]),
+            choice("animation", "animation", "speed of the spinning logo", |s| &mut s.animation, &["normal", "slow", "fast", "off"]),
+            toggle("logo", "logo", "show the logo on the main page", |s| &mut s.logo),
+            toggle("rounded", "rounded borders", "round the corners of each panel", |s| &mut s.rounded),
+            toggle("compact", "compact", "shorter logs and no logo", |s| &mut s.compact),
+            toggle("update_check", "check for updates", "look for a new tetra and a new roblox", |s| &mut s.update_check),
             toggle("menu_transparent", "transparent", "use the terminal's own background", |s| &mut s.menu_transparent),
         ],
     },
@@ -203,12 +286,22 @@ impl Preset {
     }
 }
 
-fn config_dir() -> PathBuf {
+pub(super) fn config_dir() -> PathBuf {
     crate::directories::config_home().join(crate::directories::NAME)
 }
 
 pub fn flags_path() -> PathBuf {
     config_dir().join("flags.json")
+}
+
+pub(super) fn replace_file(path: &Path, contents: &str) -> Result<()> {
+    fs::create_dir_all(path.parent().context("missing launcher settings directory")?)?;
+    let temporary = path.with_extension(format!("{}.new", std::process::id()));
+    let result = fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.with_context(|| format!("saving {}", path.display()))
 }
 
 fn path() -> PathBuf {
@@ -231,7 +324,8 @@ impl Settings {
     }
 
     fn from_json(stored: &Value) -> Self {
-        let mut settings = Self { overlay: OverlaySettings::load(&stored["vr_overlay"]), ..Self::default() };
+        let vr_before_0_4_1 = stored["flat"].as_bool().is_some_and(|flat| !flat);
+        let mut settings = Self { vr: vr_before_0_4_1, overlay: OverlaySettings::load(&stored["vr_overlay"]), in_game: InGame::load(&stored["in_game"]), ..Self::default() };
         for setting in SECTIONS.iter().flat_map(|section| section.rows) {
             setting.load(&mut settings, stored);
         }
@@ -243,19 +337,53 @@ impl Settings {
         for setting in SECTIONS.iter().flat_map(|section| section.rows) {
             setting.save(self, &mut stored);
         }
+        stored.insert("in_game".into(), self.in_game.save());
         stored.insert("vr_overlay".into(), self.overlay.save());
         Value::Object(stored)
     }
 
     pub(super) fn save(self) -> Result<()> {
-        let path = path();
-        fs::create_dir_all(path.parent().context("missing launcher settings directory")?)?;
-        let temporary = path.with_extension(format!("{}.new", std::process::id()));
-        let result = fs::write(&temporary, self.to_json().to_string()).and_then(|()| fs::rename(&temporary, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.with_context(|| format!("saving {}", path.display()))
+        replace_file(&path(), &self.to_json().to_string())
+    }
+
+    pub fn in_game(self) -> InGame {
+        self.in_game
+    }
+
+    pub fn preferred_gpu(self) -> Option<PreferredGpu> {
+        [None, Some(PreferredGpu::Integrated), Some(PreferredGpu::Discrete)][self.gpu]
+    }
+
+    pub fn most_cpu_cores(self) -> Option<usize> {
+        [None, Some(2), Some(4), Some(6), Some(8), Some(12), Some(16)][self.cpu_cores]
+    }
+
+    pub fn model_detail_distances(self) -> Option<[u32; 4]> {
+        [None, Some([100, 200, 300, 400]), Some([500, 1000, 1500, 2000]), Some([1000, 2000, 3000, 4000])][self.model_detail]
+    }
+
+    pub fn fixed_quality(self) -> Option<u32> {
+        [None, Some(1), Some(3), Some(6), Some(10), Some(14), Some(18), Some(21)][self.fixed_quality]
+    }
+
+    pub fn cursor_style(self) -> Option<usize> {
+        self.cursor.checked_sub(1)
+    }
+
+    pub fn font_style(self) -> Option<usize> {
+        self.font.checked_sub(1)
+    }
+
+    pub(super) fn accent(self) -> Color {
+        [Color::Magenta, Color::Cyan, Color::Green, Color::LightRed, Color::Reset][self.accent]
+    }
+
+    pub(super) fn animation_speed(self) -> f32 {
+        [1.0, 0.4, 2.0, 0.0][self.animation]
+    }
+
+    pub fn use_previous_roblox(self) -> bool {
+        self.roblox_version == 1
     }
 
     pub(super) fn fps_argument(self) -> &'static str {
@@ -360,7 +488,7 @@ mod tests {
     #[test]
     fn every_setting_survives_saving_in_every_state() {
         let mut settings = Settings::default();
-        for _ in 0..9 {
+        for _ in 0..12 {
             for setting in every_setting() {
                 setting.change(&mut settings, false);
             }
@@ -370,9 +498,9 @@ mod tests {
 
     #[test]
     fn settings_saved_by_older_versions_still_load() {
-        let old = serde_json::json!({"flat": true, "fps": "72", "menu_transparent": false, "vr_overlay": {"cpu": false}});
+        let old = serde_json::json!({"flat": false, "fps": "72", "menu_transparent": false, "vr_overlay": {"cpu": false}});
         let loaded = Settings::from_json(&old);
-        assert!(loaded.flat && !loaded.menu_transparent && !loaded.overlay.cpu);
+        assert!(loaded.vr && !loaded.menu_transparent && !loaded.overlay.cpu);
         assert_eq!(loaded.fps_argument(), "72");
         assert_eq!(loaded.render_scale(), 1.0);
         assert_eq!(loaded.mirror(), Mirror::Full);
@@ -382,8 +510,11 @@ mod tests {
     fn choices_match_the_values_the_runtime_uses() {
         let mut settings = Settings::default();
         for setting in every_setting() {
-            for _ in 0..9 {
+            for _ in 0..12 {
                 setting.change(&mut settings, true);
+                let _ = (settings.preferred_gpu(), settings.most_cpu_cores(), settings.model_detail_distances(), settings.fixed_quality());
+                let _ = (settings.accent(), settings.animation_speed());
+                assert!(settings.cursor_style().is_none_or(crate::mods::cursor_exists) && settings.font_style().is_none_or(crate::mods::font_exists));
                 let _ = (settings.vsync(), settings.window_size(), settings.background_fps(), settings.memory_limit_gib());
                 let _ = (settings.mirror(), settings.haptic_strength(), settings.stick_deadzone(), settings.theme());
                 assert_eq!(settings.antialiasing_samples().is_none(), settings.antialiasing == 0);
@@ -396,10 +527,10 @@ mod tests {
 
     #[test]
     fn presets_only_touch_graphics_and_the_default_preset_undoes_the_others() {
-        let start = Settings { flat: true, haptics: 1, ..Settings::default() };
+        let start = Settings { vr: true, haptics: 1, ..Settings::default() };
         let [default, performance, quality] = &PRESETS;
         let changed = quality.applied_to(performance.applied_to(start));
-        assert!(changed.flat && changed.haptics == 1 && changed.grass);
+        assert!(changed.vr && changed.haptics == 1 && changed.grass);
         assert!(changed != start);
         assert!(default.applied_to(changed) == start);
     }

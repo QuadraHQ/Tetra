@@ -294,7 +294,7 @@ fn with_frame_rate_cap(text: &str, uncapped: bool) -> String {
 }
 
 pub fn apply_frame_rate_cap(app_data: &Path, uncapped: bool) {
-    let file = app_data.join("GlobalBasicSettings_13.xml");
+    let file = crate::user_settings::file(app_data);
     let Ok(text) = std::fs::read_to_string(&file) else { return };
     let changed = with_frame_rate_cap(&text, uncapped);
     if changed != text && std::fs::write(&file, changed).is_ok() {
@@ -303,7 +303,7 @@ pub fn apply_frame_rate_cap(app_data: &Path, uncapped: bool) {
 }
 
 pub fn enable_vr_in_user_settings(app_data: &Path) {
-    let file = app_data.join("GlobalBasicSettings_13.xml");
+    let file = crate::user_settings::file(app_data);
     let Ok(mut text) = std::fs::read_to_string(&file) else { return };
     let original = text.clone();
     for name in ["VREnabled", "HasEverUsedVR"] {

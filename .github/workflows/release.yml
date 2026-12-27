@@ -24,11 +24,9 @@ jobs:
       - name: Package the release
         run: |
           mkdir dist
+          cp target/release/tetra dist/tetra-x86_64-linux
           cd dist
-          for name in tetra quadrahq-vr; do
-            cp ../target/release/tetra "$name-x86_64-linux"
-            sha256sum "$name-x86_64-linux" > "$name-x86_64-linux.sha256"
-          done
+          sha256sum tetra-x86_64-linux > tetra-x86_64-linux.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: tetra-x86_64-linux

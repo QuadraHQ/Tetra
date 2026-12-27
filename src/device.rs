@@ -40,7 +40,7 @@ fn engine_version(text: &[u8]) -> Option<String> {
     })
 }
 
-fn library_version(library: &Path) -> Option<String> {
+pub fn library_version(library: &Path) -> Option<String> {
     use object::{Object, ObjectSection};
     let bytes = crate::loader::FileMap::open(library).ok()?;
     let file = object::File::parse(&*bytes).ok()?;
@@ -61,10 +61,11 @@ fn total_memory_mb() -> i32 {
 }
 
 pub fn init(library: &Path) {
+    let asset_root = crate::mods::assets_with_mods(library.parent().unwrap_or(Path::new(".")).join("assets"));
     DEVICE.get_or_init(|| Device {
         app_version: library_version(library).unwrap_or_else(|| String::from("0.0.0")),
-        asset_root: library.parent().unwrap_or(Path::new(".")).join("assets"),
-        asset_folder: library.parent().unwrap_or(Path::new(".")).join("assets/content"),
+        asset_folder: asset_root.join("content"),
+        asset_root,
         data_dir: data_dir(),
         total_memory_mb: total_memory_mb(),
         display_width: 1920,

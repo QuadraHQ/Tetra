@@ -109,10 +109,6 @@ fn logo_at(u: f32, v: f32, lit: f32) -> Cell {
     Cell::Tile { shade: lit, color: TOP.lerp(BOTTOM, gradient) }
 }
 
-fn render_logo(angle: f32) -> Vec<Vec<Cell>> {
-    render_logo_size(angle, LOGO_W, LOGO_H)
-}
-
 fn render_logo_size(angle: f32, width: usize, height: usize) -> Vec<Vec<Cell>> {
     let c = angle.cos();
     let lit = (0.35 + 0.65 * c.abs()) * (1.0 + 0.15 * angle.sin()).min(1.0);
@@ -143,36 +139,33 @@ pub fn logo(angle: f32, width: usize, height: usize, color: bool) -> Vec<Vec<(ch
 }
 
 const WORDMARK_COLOR: Rgb = Rgb(0xff, 0xff, 0xff);
+const CREDIT: &str = "by quadra | quadrahq.org";
 const STATUS_COLOR: Rgb = Rgb(0x9a, 0x96, 0xa6);
+const BAR_REST_COLOR: Rgb = Rgb(0x4a, 0x46, 0x56);
+pub const BAR_FILLED: char = '█';
+pub const BAR_REST: char = '░';
+const SMALLEST_LOGO: usize = 7;
 
-pub fn cells(angle: f32, status: &str) -> Vec<Vec<(char, [u8; 3])>> {
-    let paint = |text: &str, Rgb(r, g, b): Rgb| text.chars().map(|ch| (ch, [r, g, b])).collect::<Vec<_>>();
-    let mut rows: Vec<Vec<(char, [u8; 3])>> = render_logo(angle)
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|cell| match cell_style(cell, true) {
-                    (ch, Some(Rgb(r, g, b))) => (ch, [r, g, b]),
-                    (ch, None) => (ch, [0, 0, 0]),
-                })
-                .collect()
-        })
-        .collect();
-    rows.push(Vec::new());
-    rows.extend(wordmark("tetra").iter().map(|row| paint(row, WORDMARK_COLOR)));
-    rows.push(Vec::new());
-    rows.push(paint(status, STATUS_COLOR));
-    rows
+pub type Row = Vec<(char, Option<[u8; 3]>)>;
+
+fn paint(text: &str, Rgb(r, g, b): Rgb) -> Row {
+    text.chars().map(|ch| (ch, Some([r, g, b]))).collect()
 }
 
-fn cell_glyph(cell: Cell, color: bool, out: &mut String) {
-    let (ch, rgb) = cell_style(cell, color);
-    match (color, rgb) {
-        (true, Some(Rgb(r, g, b))) => {
-            out.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
-        }
-        _ => out.push(ch),
+pub fn screen(angle: f32, status: &str, progress: Option<f32>, (width, height): (usize, usize), color: bool) -> Vec<Row> {
+    let mut text = vec![Row::new()];
+    text.extend(wordmark("tetra").iter().map(|row| paint(row, WORDMARK_COLOR)));
+    text.push(paint(CREDIT, STATUS_COLOR));
+    text.push(Row::new());
+    text.push(paint(status, STATUS_COLOR));
+    text.push(progress.map_or_else(Row::new, |fraction| progress_bar(fraction, width, color)));
+    let logo_height = height.saturating_sub(text.len()).min(LOGO_H).min(width * LOGO_H / LOGO_W);
+    if logo_height < SMALLEST_LOGO {
+        return text;
     }
+    let mut rows = logo(angle, logo_height * LOGO_W / LOGO_H, logo_height, color);
+    rows.extend(text);
+    rows
 }
 
 fn cell_style(cell: Cell, color: bool) -> (char, Option<Rgb>) {
@@ -189,7 +182,7 @@ fn cell_style(cell: Cell, color: bool) -> (char, Option<Rgb>) {
     }
 }
 
-const ERROR_RED: &str = "\x1b[1;38;2;255;85;85m";
+const ERROR_COLOR: Rgb = Rgb(0xff, 0x55, 0x55);
 const EXIT_HINT: &str = "press Enter to close";
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -213,68 +206,53 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 const BAR_WIDTH: usize = 40;
 
-fn progress_bar(fraction: f32, width: usize, color: bool) -> (String, usize) {
+pub fn progress_bar(fraction: f32, width: usize, color: bool) -> Row {
     let fraction = fraction.clamp(0.0, 1.0);
     let bar = width.saturating_sub(8).clamp(10, BAR_WIDTH);
     let filled = (fraction * bar as f32).round() as usize;
     let percent = format!(" {:>3.0}%", fraction * 100.0);
     if !color {
-        return (format!("[{}{}]{percent}", "#".repeat(filled), "-".repeat(bar - filled)), bar + 2 + percent.len());
+        return paint(&format!("[{}{}]{percent}", "#".repeat(filled), "-".repeat(bar - filled)), STATUS_COLOR);
     }
-    let mut text = String::new();
-    for i in 0..filled {
-        let Rgb(r, g, b) = TOP.lerp(BOTTOM, i as f32 / bar as f32);
-        text.push_str(&format!("\x1b[38;2;{r};{g};{b}m█"));
+    let mut row: Row = (0..filled).flat_map(|i| paint(&BAR_FILLED.to_string(), TOP.lerp(BOTTOM, i as f32 / bar as f32))).collect();
+    row.extend(paint(&BAR_REST.to_string().repeat(bar - filled), BAR_REST_COLOR));
+    row.extend(paint(&percent, STATUS_COLOR));
+    row
+}
+
+fn centered(row: &[(char, Option<[u8; 3]>)], width: usize, color: bool) -> String {
+    let mut line = " ".repeat(width.saturating_sub(row.len()) / 2);
+    let mut current = None;
+    for &(ch, wanted) in row {
+        if color && wanted.is_some() && wanted != current {
+            let [r, g, b] = wanted.unwrap_or_default();
+            line.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+            current = wanted;
+        }
+        line.push(ch);
     }
-    text.push_str(&format!("\x1b[2m{}\x1b[0m{percent}", "░".repeat(bar - filled)));
-    (text, bar + percent.len())
+    if current.is_some() {
+        line.push_str("\x1b[0m");
+    }
+    line
 }
 
 pub fn frame(angle: f32, status: &str, width: usize, color: bool) -> Vec<String> {
-    frame_with_error(angle, status, None, None, width, color)
+    frame_with_error(angle, status, None, None, (width, LOGO_H * 2), color)
 }
 
-pub fn frame_with_error(angle: f32, status: &str, progress: Option<f32>, error: Option<&str>, width: usize, color: bool) -> Vec<String> {
-    let center = |text: &str, visible: usize| {
-        let pad = width.saturating_sub(visible) / 2;
-        format!("{}{text}", " ".repeat(pad))
-    };
-    let mut lines = Vec::new();
-    for row in render_logo(angle) {
-        let mut s = String::new();
-        for cell in row {
-            cell_glyph(cell, color, &mut s);
-        }
-        if color {
-            s.push_str("\x1b[0m");
-        }
-        lines.push(center(&s, LOGO_W));
-    }
-    lines.push(String::new());
-    for row in wordmark("tetra") {
-        let visible = row.chars().count();
-        let row = if color { format!("\x1b[1;38;2;255;255;255m{row}\x1b[0m") } else { row };
-        lines.push(center(&row, visible));
-    }
-    lines.push(String::new());
-    let st = if color { format!("\x1b[2m{status}\x1b[0m") } else { status.to_string() };
-    lines.push(center(&st, status.chars().count()));
-    if let (Some(fraction), None) = (progress, error) {
-        let (bar, visible) = progress_bar(fraction, width, color);
-        lines.push(center(&bar, visible));
-    }
+fn frame_with_error(angle: f32, status: &str, progress: Option<f32>, error: Option<&str>, (width, height): (usize, usize), color: bool) -> Vec<String> {
+    let mut failure = Vec::new();
     if let Some(error) = error {
-        lines.push(String::new());
-        for line in wrap(error, width) {
-            let visible = line.chars().count();
-            let line = if color { format!("{ERROR_RED}{line}\x1b[0m") } else { line };
-            lines.push(center(&line, visible));
-        }
-        lines.push(String::new());
-        let hint = if color { format!("\x1b[2m{EXIT_HINT}\x1b[0m") } else { EXIT_HINT.to_string() };
-        lines.push(center(&hint, EXIT_HINT.len()));
+        failure.push(Row::new());
+        failure.extend(wrap(error, width).iter().map(|line| paint(line, ERROR_COLOR)));
+        failure.push(Row::new());
+        failure.push(paint(EXIT_HINT, STATUS_COLOR));
     }
-    lines
+    let progress = progress.filter(|_| error.is_none());
+    let mut rows = screen(angle, status, progress, (width, height.saturating_sub(failure.len() + 1)), color);
+    rows.extend(failure);
+    rows.iter().map(|row| centered(row, width, color)).collect()
 }
 
 fn terminal_size() -> (usize, usize) {
@@ -339,6 +317,7 @@ impl Splash {
 
     pub fn set_progress(&self, fraction: f32) {
         let value = fraction.clamp(0.0, 1.0);
+        crate::loading_screen::set_progress(value);
         let mut current = self.progress.lock().unwrap();
         let previous = *current;
         let next = previous.map_or(value, |shown| shown.max(value));
@@ -405,10 +384,10 @@ fn animate(status: &Mutex<String>, error: &Mutex<Option<String>>, progress: &Mut
             Some(_) => spun.min(*rest.get_or_insert((spun / (2.0 * PI)).ceil() * 2.0 * PI)),
             None => spun,
         };
-        let (width, height) = terminal_size();
+        let size = terminal_size();
         let text = status.lock().unwrap().clone();
-        let lines = frame_with_error(angle, &text, *progress.lock().unwrap(), failure.as_deref(), width, color);
-        let top = height.saturating_sub(lines.len()) / 2;
+        let lines = frame_with_error(angle, &text, *progress.lock().unwrap(), failure.as_deref(), size, color);
+        let top = size.1.saturating_sub(lines.len()) / 2;
         let mut buf = String::from("\x1b[H");
         buf.push_str(&"\x1b[2K\n".repeat(top));
         for line in &lines {
@@ -433,26 +412,37 @@ fn animate(status: &Mutex<String>, error: &Mutex<Option<String>>, progress: &Mut
 mod tests {
     use super::*;
 
-    #[test]
-    fn plain_bar_fills_in_proportion() {
-        let (bar, visible) = progress_bar(0.5, 80, false);
-        assert_eq!(bar.chars().count(), visible);
-        assert_eq!(bar.matches('#').count(), BAR_WIDTH / 2);
-        assert!(bar.ends_with(" 50%"));
+    fn text(row: &Row) -> String {
+        row.iter().map(|(ch, _)| ch).collect()
     }
 
     #[test]
-    fn bar_is_clamped_and_shrinks_on_narrow_terminals() {
-        assert!(progress_bar(2.0, 80, false).0.ends_with("100%"));
-        assert_eq!(progress_bar(-1.0, 80, false).0.matches('#').count(), 0);
-        assert_eq!(progress_bar(0.5, 20, false).1, 12 + 2 + 5);
+    fn the_bar_fills_in_proportion_and_fits_narrow_terminals() {
+        let bar = |fraction, width| text(&progress_bar(fraction, width, false));
+        assert_eq!(bar(0.5, 80).matches('#').count(), BAR_WIDTH / 2);
+        assert!(bar(0.5, 80).ends_with(" 50%") && bar(2.0, 80).ends_with("100%"));
+        assert_eq!(bar(-1.0, 80).matches('#').count(), 0);
+        assert_eq!(bar(0.5, 20).len(), 12 + 2 + 5);
+        assert_eq!(text(&progress_bar(0.5, 80, true)).matches(BAR_FILLED).count(), BAR_WIDTH / 2);
     }
 
     #[test]
-    fn frame_shows_the_bar_below_the_status_and_hides_it_on_error() {
-        let with = frame_with_error(0.0, "working", Some(0.25), None, 80, false);
-        assert!(with.last().unwrap().contains("25%"));
-        let failed = frame_with_error(0.0, "working", Some(0.25), Some("boom"), 80, false);
+    fn the_screen_fits_every_size_and_keeps_its_text() {
+        for height in [11, 18, 24, 60] {
+            let rows = screen(0.0, "loading", Some(0.25), (80, height), true);
+            assert!(rows.len() <= height, "{height}");
+            let lines: Vec<String> = rows.iter().map(text).collect();
+            let credit = lines.iter().position(|line| line == CREDIT).unwrap();
+            assert_eq!(lines[credit - 1], *wordmark("tetra").last().unwrap());
+            assert_eq!(lines[credit + 2], "loading");
+            assert!(lines[credit + 3].contains("25%"));
+        }
+    }
+
+    #[test]
+    fn a_failure_replaces_the_bar() {
+        let failed = frame_with_error(0.0, "working", Some(0.25), Some("boom"), (80, 40), false);
+        assert!(failed.iter().any(|line| line.trim() == "boom"));
         assert!(!failed.iter().any(|line| line.contains('%')));
     }
 }

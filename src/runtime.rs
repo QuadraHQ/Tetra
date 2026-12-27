@@ -96,6 +96,9 @@ fn load_roblox(library: &Path, splash: &Splash) -> Result<&'static LoadedLibrary
 
 fn set_directories() -> Result<()> {
     let data = &device::get().data_dir;
+    if let Err(error) = crate::user_settings::apply(&data.join("files/appData"), crate::launcher::live().in_game().chosen()) {
+        log!("settings: warning: could not change Roblox's own settings ({error:#})");
+    }
     crate::vr_device::apply_frame_rate_cap(&data.join("files/appData"), crate::options::fps_limit().needs_uncapped_roblox());
     if crate::vr_device::active() {
         crate::vr_device::enable_vr_in_user_settings(&data.join("files/appData"));
@@ -397,6 +400,7 @@ fn start_game(surface: Handle, payload: &str) -> Result<()> {
         crate::vr_device::mark_vr_app_build(roblox);
     }
     let request = JoinRequest::parse(payload)?;
+    crate::discord::joined(request.place_id());
     let user = crate::account::session_user();
     let params = request.start_game_params(surface, platform_params(), device_params(), &user)?;
     let method = "nativeAppBridgeV2StartGameWithParam";
@@ -568,6 +572,7 @@ fn handle_input(input: &Input, surface: Handle, scene: &mut Scene, event: InputE
                 log!("runtime: Roblox ended the experience with error {code}");
             }
             call_native("NativeGLInterface", "nativeAppBridgeV2LeaveGame", &[])?;
+            crate::discord::left();
             if crate::launcher::live().close_on_leave {
                 log!("runtime: closing after leaving the experience");
                 return Ok(false);

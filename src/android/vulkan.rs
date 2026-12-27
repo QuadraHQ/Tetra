@@ -3,6 +3,7 @@ use std::sync::{Mutex, OnceLock};
 
 use ash::vk;
 
+use crate::launcher::PreferredGpu;
 use crate::log;
 use crate::window::{self, SurfaceKind};
 
@@ -178,6 +179,54 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, allocator: *c
     if let Some(destroy) = unsafe { host_function::<vk::PFN_vkDestroyInstance>(instance, c"vkDestroyInstance") } {
         unsafe { destroy(instance, allocator) };
     }
+}
+
+fn preferred<T: Copy>(devices: Vec<(T, vk::PhysicalDeviceType)>, preference: Option<PreferredGpu>) -> Vec<T> {
+    let wanted = match preference {
+        Some(PreferredGpu::Integrated) => Some(vk::PhysicalDeviceType::INTEGRATED_GPU),
+        Some(PreferredGpu::Discrete) => Some(vk::PhysicalDeviceType::DISCRETE_GPU),
+        None => None,
+    };
+    let found = devices.iter().any(|(_, kind)| Some(*kind) == wanted);
+    devices.into_iter().filter(|(_, kind)| !found || Some(*kind) == wanted).map(|(device, _)| device).collect()
+}
+
+unsafe extern "system" fn enumerate_physical_devices(instance: vk::Instance, count: *mut u32, out: *mut vk::PhysicalDevice) -> vk::Result {
+    let Some(enumerate) = (unsafe { host_function::<vk::PFN_vkEnumeratePhysicalDevices>(instance, c"vkEnumeratePhysicalDevices") }) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let preference = if crate::xr::active() { None } else { crate::launcher::live().preferred_gpu() };
+    let properties = unsafe { host_function::<vk::PFN_vkGetPhysicalDeviceProperties>(instance, c"vkGetPhysicalDeviceProperties") };
+    let (Some(_), Some(properties)) = (preference, properties) else {
+        return unsafe { enumerate(instance, count, out) };
+    };
+    let mut total = 0;
+    let result = unsafe { enumerate(instance, &mut total, std::ptr::null_mut()) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut devices = vec![vk::PhysicalDevice::null(); total as usize];
+    let result = unsafe { enumerate(instance, &mut total, devices.as_mut_ptr()) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    devices.truncate(total as usize);
+    let kind = |device| {
+        let mut found = vk::PhysicalDeviceProperties::default();
+        unsafe { properties(device, &mut found) };
+        found.device_type
+    };
+    let devices = preferred(devices.into_iter().map(|device| (device, kind(device))).collect(), preference);
+    if out.is_null() {
+        unsafe { *count = devices.len() as u32 };
+        return vk::Result::SUCCESS;
+    }
+    let written = devices.len().min(unsafe { *count } as usize);
+    unsafe {
+        std::ptr::copy_nonoverlapping(devices.as_ptr(), out, written);
+        *count = written as u32;
+    }
+    if written < devices.len() { vk::Result::INCOMPLETE } else { vk::Result::SUCCESS }
 }
 
 unsafe extern "system" fn create_device(
@@ -375,6 +424,7 @@ fn override_for(name: &CStr) -> Option<usize> {
         b"vkEnumerateInstanceExtensionProperties" => enumerate_instance_extension_properties as *const () as usize,
         b"vkCreateInstance" => create_instance as *const () as usize,
         b"vkDestroyInstance" => destroy_instance as *const () as usize,
+        b"vkEnumeratePhysicalDevices" => enumerate_physical_devices as *const () as usize,
         b"vkCreateDevice" => create_device as *const () as usize,
         b"vkCreateAndroidSurfaceKHR" => create_android_surface as *const () as usize,
         b"vkDestroySurfaceKHR" => destroy_surface as *const () as usize,
@@ -415,6 +465,15 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preferred_graphics_card_is_used_only_when_it_exists() {
+        let both = || vec![(1, vk::PhysicalDeviceType::INTEGRATED_GPU), (2, vk::PhysicalDeviceType::DISCRETE_GPU)];
+        assert_eq!(preferred(both(), None), [1, 2]);
+        assert_eq!(preferred(both(), Some(PreferredGpu::Integrated)), [1]);
+        assert_eq!(preferred(both(), Some(PreferredGpu::Discrete)), [2]);
+        assert_eq!(preferred(vec![(1, vk::PhysicalDeviceType::INTEGRATED_GPU)], Some(PreferredGpu::Discrete)), [1]);
+    }
     use ash::vk::Handle;
 
     #[test]

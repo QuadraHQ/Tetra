@@ -58,6 +58,10 @@ fn string_field<'a>(payload: &'a Map<String, Json>, key: &str) -> Result<&'a str
 }
 
 impl JoinRequest {
+    pub fn place_id(&self) -> i64 {
+        self.place_id
+    }
+
     pub fn parse(payload: &str) -> Result<Self> {
         let payload: Map<String, Json> =
             serde_json::from_str(payload).context("invalid game join notification JSON")?;

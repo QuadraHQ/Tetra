@@ -175,6 +175,8 @@ struct Nvml {
     temperature: unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> c_int,
 }
 
+unsafe impl Send for Nvml {}
+
 impl Nvml {
     fn open(pci: &CStr) -> Option<Self> {
         let library = unsafe { Library::new("libnvidia-ml.so.1") }.ok()?;

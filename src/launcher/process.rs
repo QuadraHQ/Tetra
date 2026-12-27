@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::{CHILD_ENV, JobKind, STOP_GRACE, Settings};
+use super::{Advanced, CHILD_ENV, JobKind, STOP_GRACE, Settings};
 
 pub struct Job {
     pub kind: JobKind,
@@ -25,27 +25,32 @@ pub struct Job {
     stopping: Option<Instant>,
 }
 
-fn runtime_command(settings: &Settings, executable: &Path, limiter: Option<&Path>) -> Command {
+fn runtime_command(settings: &Settings, executable: &Path, limiter: Option<&Path>, wrapper: &[String]) -> Command {
     let limit = settings.memory_limit_gib().zip(limiter);
-    let Some((gib, limiter)) = limit else { return Command::new(executable) };
+    let mut launched = wrapper.iter().map(PathBuf::from).chain([executable.to_owned()]);
+    let Some((gib, limiter)) = limit else {
+        let mut command = Command::new(launched.next().unwrap_or_default());
+        command.args(launched);
+        return command;
+    };
     let mut command = Command::new(limiter);
     command
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--property=MemoryMax={gib}G"))
         .arg("--property=MemorySwapMax=0")
         .arg("--")
-        .arg(executable);
+        .args(launched);
     command
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(super) fn find_program(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|directory| directory.join(name)).find(|path| path.is_file())
 }
 
 impl Job {
-    pub fn start(kind: JobKind, settings: &Settings, library: Option<&Path>) -> Result<Self> {
-        if kind == JobKind::Roblox && library.is_none() {
-            bail!("no Roblox library to launch; open the launcher with tetra tui <libroblox.so>");
+    pub fn start(kind: JobKind, settings: &Settings, target: Option<&Path>, place: Option<i64>) -> Result<Self> {
+        if kind == JobKind::Roblox && target.is_none() {
+            bail!("Roblox is not installed yet; choose install roblox first");
         }
         let (output, writer) = UnixStream::pair()?;
         output.set_nonblocking(true)?;
@@ -57,7 +62,10 @@ impl Job {
             if settings.memory_limit_gib().is_some() && limiter.is_none() {
                 bail!("the memory limit needs systemd-run; turn it off under performance to launch");
             }
-            runtime_command(settings, &executable, limiter.as_deref())
+            let advanced = Advanced::load();
+            let mut command = runtime_command(settings, &executable, limiter.as_deref(), &advanced.launch_wrapper()?);
+            command.envs(advanced.environment());
+            command
         } else {
             Command::new(executable)
         };
@@ -68,9 +76,15 @@ impl Job {
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
-        if let Some(library) = library.filter(|_| kind == JobKind::Roblox) {
-            command.arg(library).args(["--fps", settings.fps_argument()]);
-            if !settings.flat {
+        if let Some(target) = target {
+            command.arg(target);
+        }
+        if kind == JobKind::Roblox {
+            command.args(["--fps", settings.fps_argument()]);
+            if let Some(place) = place {
+                command.args(["--place", &place.to_string()]);
+            }
+            if settings.vr {
                 command.arg("--vr");
             }
             if settings.mangohud {
@@ -185,16 +199,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_memory_limit_wraps_the_runtime_and_no_limit_starts_it_directly() {
+    fn a_memory_limit_and_a_wrapper_go_in_front_of_the_runtime() {
         let executable = Path::new("/opt/tetra");
         let limiter = Some(Path::new("/usr/bin/systemd-run"));
         let mut settings = Settings::default();
-        assert_eq!(runtime_command(&settings, executable, limiter).get_program(), "/opt/tetra");
+        assert_eq!(runtime_command(&settings, executable, limiter, &[]).get_program(), "/opt/tetra");
+        let wrapped = runtime_command(&settings, executable, limiter, &["gamescope".into(), "--".into()]);
+        assert_eq!(wrapped.get_program(), "gamescope");
+        assert_eq!(wrapped.get_args().collect::<Vec<_>>(), ["--", "/opt/tetra"]);
         let limit = super::super::SECTIONS.iter().flat_map(|s| s.rows).find(|s| s.key == "memory_limit").unwrap();
         limit.change(&mut settings, false);
-        let command = runtime_command(&settings, executable, limiter);
+        let command = runtime_command(&settings, executable, limiter, &["gamemoderun".into()]);
         assert_eq!(command.get_program(), "/usr/bin/systemd-run");
         assert!(command.get_args().any(|argument| argument == "--property=MemoryMax=4G"));
-        assert_eq!(command.get_args().last().unwrap(), "/opt/tetra");
+        assert!(command.get_args().collect::<Vec<_>>().ends_with(&["--".as_ref(), "gamemoderun".as_ref(), "/opt/tetra".as_ref()]));
     }
 }

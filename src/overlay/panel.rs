@@ -55,10 +55,10 @@ impl Panel {
             fields.push(("gpu temp", display(metrics.gpu_temperature, |value| format!("{value:.0} °c"))));
         }
         if settings.refresh_rate {
-            fields.push(("headset refresh", display(metrics.refresh_rate, |value| format!("{value:.0} hz"))));
+            fields.push((if metrics.headset { "headset refresh" } else { "refresh rate" }, display(metrics.refresh_rate, |value| format!("{value:.0} hz"))));
         }
         if settings.eye_resolution {
-            fields.push(("per eye", display(metrics.eye_size, |(width, height)| format!("{width}×{height}"))));
+            fields.push((if metrics.headset { "per eye" } else { "resolution" }, display(metrics.picture_size, |(width, height)| format!("{width}×{height}"))));
         }
         let count = fields.len() as u32;
         let graphs = u32::from(settings.fps_graph) + u32::from(settings.frame_graph);

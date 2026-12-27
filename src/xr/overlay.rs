@@ -1,7 +1,3 @@
-mod gpu;
-mod panel;
-mod telemetry;
-
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -11,11 +7,9 @@ use openxr as xr;
 
 use crate::android::Staging;
 use crate::launcher::OverlaySettings;
-use panel::{HEIGHT, Panel, WIDTH};
-use telemetry::{Metrics, SAMPLE_PERIOD, Sample, Telemetry};
-
-pub(super) use gpu::GpuSensors;
-pub(super) use telemetry::FrameInfo;
+use crate::overlay::gpu::GpuSensors;
+use crate::overlay::panel::{HEIGHT, Panel, WIDTH};
+use crate::overlay::telemetry::{FrameInfo, Metrics, SAMPLE_PERIOD, Sample, Telemetry};
 
 const BUFFER_BYTES: u64 = WIDTH as u64 * HEIGHT as u64 * 4;
 const PIXEL_SIZE: f32 = 0.001;

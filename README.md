@@ -2,26 +2,36 @@
 
 Tetra, formerly Quadra VR, is Quadra's Android runtime. It runs Roblox's x86_64
 Android client in a Linux window, or in a VR headset through OpenXR with WiVRn,
-SteamVR, or ALVR. Flat screen is the default; choose VR with `--vr` or by turning
-off **flat screen** in the launcher. Headset output is still in development.
+SteamVR, or ALVR. It plays on the desktop by default; choose VR with `--vr` or by turning
+on **vr** on the launcher's VR page, which asks you to confirm first. VR is experimental and may be buggy.
 
 It is written from scratch. Other Android-on-Linux projects are used only as
 black boxes to compare behaviour against, never as source.
 
 ## Quick start
 
-Use x86_64 Linux with Vulkan drivers and a Wayland or X11 session. To build
-from this checkout, install Rust nightly, a C compiler, CMake, pkg-config,
+Use x86_64 Linux with Vulkan drivers, SDL3 and a Wayland or X11 session. Install
+the newest release with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/QuadraHQ/Tetra/main/install.sh | bash
+```
+
+It checks the download, puts `tetra` in `~/.local/bin` and asks whether to install
+[Quadra](https://github.com/QuadraHQ/Quadra) as well, using Quadra's own installer. Answer ahead of
+time with `--quadra` or `--no-quadra` after `bash -s --`. Run it again to update.
+
+To build from this checkout, install Rust nightly, a C compiler, CMake, pkg-config,
 and the SDL3 development package (`SDL3-devel` on Void Linux or
 `libsdl3-dev` on Debian).
 
 ```sh
 cargo +nightly install --locked --path .
-tetra tui /path/to/libroblox.so
+tetra
 ```
 
 You can also start the terminal launcher from the checkout with
-`cargo +nightly run --locked -- tui /path/to/libroblox.so`. Select **Launch** to start Roblox. The launcher
+`cargo +nightly run --locked`. Select **Install Roblox** once, then **Launch**. The launcher
 stays open with logs, CPU usage across threads, and resident memory. While
 Roblox runs, **Launch** becomes **Stop**. Press `e` to show only problems in the
 logs.
@@ -32,18 +42,36 @@ a changed value, and `r` restores the default.
 | Page | Settings |
 |---|---|
 | Presets | Roblox default, performance, quality |
-| Display | Flat screen, frame rate, vsync, fullscreen, window size, background fps |
-| Performance | GameMode, memory limit, background saver, texture detail, grass, menu blur, dynamic resolution, antialiasing, MangoHud |
-| VR | Render scale, desktop mirror, vibration, stick deadzone, hand direction, floating menu |
-| Roblox | Theme, fps counter, usage stats, close on leave |
-| Launcher | Update check, transparency |
+| Display | Frame rate, vsync, fullscreen, window size, background fps, graphics card, system scaling |
+| Performance | GameMode, memory limit, background saver, processor cores, MangoHud |
+| Graphics | Texture detail, grass, menu blur, dynamic resolution, antialiasing, model detail, fixed quality, lighting updates, gray sky |
+| In game | Roblox's own settings: graphics quality, volume, camera, movement, sensitivity, chat, player list, text size, VR comfort and more |
+| Overlay | The performance panel on the desktop and in the headset |
+| VR | VR on or off, render scale, desktop mirror, vibration, stick deadzone, hand direction, floating menu |
+| Roblox | Version, theme, fps counter, usage stats, block telemetry, Discord status, close on leave |
+| Mods | Cursor, font, mods folder |
+| Launcher | Start Roblox on open, app menu entry, Roblox links, accent, animation, logo, borders, compact, update check, transparency |
+| Advanced | Launch wrapper, environment variables, fast flags, custom cursor and font files |
 
 Vsync, background fps, desktop mirror, vibration, stick deadzone, hand direction,
-and close on leave apply while Roblox runs. The rest apply at the next launch.
+close on leave, block telemetry and the overlay apply while Roblox runs. The rest apply at the next launch.
 The **display** frame rate follows the monitor on a flat screen and the headset
 in VR.
 
-To send other Roblox flags, put them in
+**In game** settings start as `in roblox`, which leaves your choice in Roblox alone.
+Anything else is written to Roblox's settings file at every launch, so it wins over
+what you change inside Roblox. Going back to `in roblox` keeps the last value until
+you change it in Roblox.
+
+**Mods** never touch the installed Roblox. Tetra starts it from a linked copy of its
+files with yours in place. The mods folder is `~/.config/tetra/mods` and mirrors
+Roblox's `content` folder, for example `textures/Cursors/KeyboardMouse/ArrowCursor.png`.
+Name a file like `sky_Delete.png` to remove Roblox's `sky.png`.
+
+The launch wrapper and environment variables on **Advanced** apply when Roblox is
+started from the launcher, not with `tetra run`.
+
+To send Roblox flags, type them under **Advanced** or put them in
 `$XDG_CONFIG_HOME/tetra/flags.json`, or `~/.config/tetra/flags.json`.
 They win over the settings above. A file with a mistake is ignored and the log
 says why.
@@ -52,9 +80,9 @@ says why.
 { "FFlagDebugDisplayFPS": true }
 ```
 
-Open **Overlay** in the sidebar to choose which stats appear in the headset.
+Open **Overlay** in the sidebar to choose which stats the performance panel shows.
 You can show fps, average and p99 frame time, process CPU and RAM, GPU load,
-VRAM, GPU temperature, headset refresh, and per-eye resolution. The fps and
+VRAM, GPU temperature, refresh rate, and resolution. The fps and
 frame time graphs can show the last 10, 30, or 60 seconds. P99 frame time
 summarizes the last five seconds of frame intervals.
 
@@ -64,19 +92,35 @@ process GPU load and estimated resident process VRAM. GPU temperature requires
 a driver sensor. Integrated GPUs that only use shared system memory have no
 dedicated VRAM reading.
 
-Overlay settings apply while VR is running. Look down to fade in the pinned
-panel, or use **visibility** to keep it in view. You can also adjust the look
-angle, horizontal position, size, background transparency, and Quadra logo.
+On the desktop the panel sits at the bottom left of the window. Use **desktop edge**
+and **position** to move it, or turn **overlay** off. In the headset, look down to
+fade in the pinned panel, or use **visibility** to keep it in view, and adjust the
+look angle. Size, background transparency, and the Quadra logo apply to both.
 
-**Clear Data** removes local Roblox app data after confirmation.
+**Clear Cache** removes only files Roblox can download again. **Clear Data** removes local Roblox app data after confirmation.
 
-Use `tetra run /path/to/libroblox.so` for direct launch from a script or
-another launcher. Running `tetra` in a terminal opens the launcher
-without a library, so **Launch** is unavailable there.
+## Getting Roblox
 
-The runtime does not download Roblox. Quadra installs it and passes the
-library path. To run it yourself, unpack Roblox Android: the `libroblox.so` from
-the x86_64 split APK, with the base APK's `assets/` folder beside it.
+Choose **Install Roblox** in the launcher, or use the command line:
+
+| Source | Command |
+|---|---|
+| Download the latest from Google Play | `tetra install` |
+| Your own APKs | `tetra install Roblox.xapk`, `tetra install base.apk config.x86_64.apk`, or `tetra install folder/` |
+
+Downloads use links from [Quadra's manifest server](https://github.com/QuadraHQ/manifest).
+Your own files can be a single `.apk`, the main APK with its x86_64 split, a folder
+holding them, or an `.xapk`, `.apkm` or `.apks` bundle. They must be the x86_64
+version; most mirrors offer the ARM one for phones first. Both kinds must carry
+Roblox's own signature, so modified APKs are refused.
+
+The version installed last is used and the one before it is kept. If an update causes
+trouble, set **version** to `previous` on the Roblox page. The launcher says when a
+newer Roblox is available but never installs it by itself.
+
+`tetra run` starts the installed Roblox without the launcher. To use files you unpacked
+yourself, pass the library with its `assets/` folder beside it: `tetra run
+/path/to/libroblox.so` or `tetra tui /path/to/libroblox.so`.
 
 Tetra finds the places it hooks for VR when Roblox loads, so it is not tied to one
 Roblox version. 2.748.1527, 2.749.1427 and 2.750.2046 are known to start. If a
@@ -90,7 +134,7 @@ return to the app. Game audio is still in development.
 ## Updates
 
 Tagged releases are built by GitHub Actions and published on the
-[Releases page](https://github.com/QuadraHQ/QuadraVR-Android/releases) with a
+[Releases page](https://github.com/QuadraHQ/Tetra/releases) with a
 SHA-256 checksum. On every launch from the terminal launcher, Tetra
 checks for a newer release, and if there is one it downloads it, verifies the
 checksum, replaces itself and restarts. A failed check never stops the launch. Set `TETRA_NO_UPDATE=1`
@@ -99,11 +143,11 @@ yourself.
 
 Version 0.4.0 renamed Quadra VR to Tetra. The first start moves settings and game
 data from the `quadrahq-vr` folders to `tetra`, and environment variables now start
-with `TETRA_`. Releases still carry the binary under its old name too, so 0.3
-installs can update themselves.
+with `TETRA_`. Since 0.4.1, releases carry only the `tetra` binary, so 0.3 installs
+cannot update themselves and need a fresh download.
 
 To publish a release, bump `version` in `Cargo.toml`, then push a matching tag
-such as `v0.4.0`.
+such as `v0.4.1`.
 
 ## Troubleshooting
 
@@ -142,12 +186,13 @@ such as `v0.4.0`.
 ```sh
 tetra --help
 tetra --version
-tetra run /path/to/libroblox.so
+tetra install
+tetra run
+tetra open "roblox://placeId=1818"
 tetra inspect /path/to/libroblox.so
 tetra splash
 ```
 
-The library path must have an `assets/` directory beside `libroblox.so`.
 The window uses Wayland when
 `WAYLAND_DISPLAY` is set and X11 otherwise.
 
@@ -158,4 +203,5 @@ with `SIGTRAP` immediately after mapping `libroblox.so`.
 
 ## License
 
-MIT, like Quadra.
+MIT, like Quadra. The fonts in `data/mods/fonts` use the SIL Open Font License; each
+folder has its copy.

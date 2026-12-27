@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::log;
 use crate::splash::Splash;
 
-const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/QuadraHQ/QuadraVR-Android/releases/latest";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/QuadraHQ/Tetra/releases/latest";
 const BINARY_ASSET: &str = "tetra-x86_64-linux";
 const CHECKSUM_ASSET: &str = "tetra-x86_64-linux.sha256";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,7 +45,7 @@ pub struct Release {
     checksum_url: String,
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
+pub fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .user_agent(format!("tetra/{}", env!("CARGO_PKG_VERSION")))
@@ -107,7 +107,7 @@ fn digest_of(path: &Path) -> Result<String> {
     Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn copy_reporting(reader: &mut impl Read, writer: &mut impl Write, total: Option<u64>, progress: &dyn Fn(f32)) -> io::Result<u64> {
+pub fn copy_reporting(reader: &mut impl Read, writer: &mut impl Write, total: Option<u64>, progress: &dyn Fn(f32)) -> io::Result<u64> {
     let mut buffer = [0; 64 * 1024];
     let mut copied = 0u64;
     let mut reported = 0.0f32;
