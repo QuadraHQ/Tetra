@@ -54,6 +54,10 @@ extern "C" fn on_fatal_signal(signal: c_int, info: *mut libc::siginfo_t, context
     let program_counter = arch::program_counter(context);
     let stack_pointer = arch::stack_pointer(context);
     let fault = unsafe { (*info).si_addr() } as usize;
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(REPORT_SECONDS);
+    }
     unsafe { libc::write(libc::STDERR_FILENO, LEAVE_SPLASH.as_ptr().cast(), LEAVE_SPLASH.len()) };
     let headline = format!("crash: signal {signal} at {program_counter:#x}\n");
     unsafe { libc::write(libc::STDERR_FILENO, headline.as_ptr().cast(), headline.len()) };
@@ -80,6 +84,7 @@ extern "C" fn on_fatal_signal(signal: c_int, info: *mut libc::siginfo_t, context
     unsafe { libc::_exit(128 + signal) };
 }
 
+const REPORT_SECONDS: u32 = 5;
 const ALTERNATE_STACK_SIZE: usize = 1 << 20;
 
 fn install_alternate_stack() {

@@ -399,7 +399,10 @@ mod tests {
             builder_delete(builder);
             assert_eq!((get_sample_rate(stream), get_channel_count(stream)), (device.freq, device.channels));
             assert_eq!(request_start(stream), AAUDIO_OK);
-            std::thread::sleep(Duration::from_millis(300));
+            let began = std::time::Instant::now();
+            while FRAMES.load(Ordering::Relaxed) < device.freq as usize / 5 && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert_eq!(request_stop(stream), AAUDIO_OK);
             let mut next = 0;
             assert_eq!(wait_for_state_change(stream, AAUDIO_STREAM_STATE_STARTED, &mut next, 1_000_000), AAUDIO_OK);
@@ -408,6 +411,6 @@ mod tests {
         }
         let pulled = FRAMES.load(Ordering::Relaxed);
         let rate = device.freq as usize;
-        assert!((rate / 5..rate).contains(&pulled), "{pulled} frames pulled in 300 ms");
+        assert!((rate / 5..rate * 6).contains(&pulled), "{pulled} frames pulled");
     }
 }

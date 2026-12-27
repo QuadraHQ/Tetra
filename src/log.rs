@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -18,6 +18,14 @@ pub fn log_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
+fn open(directory: &Path, new_run: bool) -> std::io::Result<File> {
+    let latest = directory.join("latest.log");
+    if new_run {
+        let _ = std::fs::rename(&latest, directory.join("previous.log"));
+    }
+    File::options().create(true).append(true).open(latest)
+}
+
 fn file() -> Option<&'static Mutex<File>> {
     if cfg!(test) {
         return None;
@@ -25,7 +33,7 @@ fn file() -> Option<&'static Mutex<File>> {
     FILE.get_or_init(|| {
         let dir = log_dir();
         std::fs::create_dir_all(&dir).ok()?;
-        File::create(dir.join("latest.log")).ok().map(Mutex::new)
+        open(&dir, std::env::args().nth(1).as_deref() == Some("run")).ok().map(Mutex::new)
     })
     .as_ref()
 }
@@ -44,4 +52,22 @@ pub fn write(line: &str) {
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => { $crate::log::write(&format!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_run_starts_a_new_log_and_keeps_the_last_one() {
+        let directory = std::env::temp_dir().join(format!("tetra-log-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        writeln!(open(&directory, true).unwrap(), "crash").unwrap();
+        writeln!(open(&directory, false).unwrap(), "cleared").unwrap();
+        assert_eq!(std::fs::read_to_string(directory.join("latest.log")).unwrap(), "crash\ncleared\n");
+        open(&directory, true).unwrap();
+        assert_eq!(std::fs::read_to_string(directory.join("latest.log")).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(directory.join("previous.log")).unwrap(), "crash\ncleared\n");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

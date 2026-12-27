@@ -4,12 +4,14 @@ mod in_game;
 mod overlay;
 mod playtime;
 mod process;
+mod reopen;
 mod session;
 mod settings;
 mod view;
 
 pub use advanced::Advanced;
 pub use overlay::OverlaySettings;
+pub use reopen::reopen_when_roblox_closes;
 pub use settings::{Mirror, PreferredGpu, Settings, Vsync, flags_path, live};
 
 use std::collections::VecDeque;
@@ -32,11 +34,12 @@ use crate::install::Installed;
 use advanced::TEXT_SETTINGS;
 use in_game::InGame;
 use process::Ending;
-use settings::{PRESETS, SECTIONS};
+use settings::{PRESETS, SECTIONS, WhilePlaying};
 
 const CHILD_ENV: &str = "TETRA_LAUNCHER_CHILD";
 const MAX_LOG_LINES: usize = 500;
 const FRAME_INTERVAL: Duration = Duration::from_millis(65);
+const PLAYING_FRAME_INTERVAL: Duration = Duration::from_millis(500);
 const INSTALL_SOURCES: [(&str, &str); 2] = [
     ("download it", "get the latest roblox from google play through quadra's manifest server"),
     ("use my own apks", "a roblox file or folder you already have. it must be the version for your processor"),
@@ -65,6 +68,7 @@ pub const CACHE: &[&str] = &["cache"];
 pub enum Start {
     Menu,
     Roblox(Option<i64>),
+    Returning,
 }
 
 const ACTIONS: [Action; 16] = [
@@ -256,6 +260,7 @@ struct Launcher {
     status: String,
     failed: bool,
     ready: bool,
+    stays_open: bool,
     progress: Option<u8>,
     logs: VecDeque<String>,
     problems_only: bool,
@@ -293,6 +298,7 @@ impl Launcher {
                 .map_or(ready, |error| format!("{error:#}")),
             failed: loaded.is_err(),
             ready: false,
+            stays_open: false,
             progress: None,
             logs: VecDeque::new(),
             problems_only: false,
@@ -365,6 +371,11 @@ impl Launcher {
 
     fn start_with(&mut self, kind: JobKind, target: Option<PathBuf>) {
         self.page = Page::Home;
+        if kind == JobKind::Install && session::Session::running().is_some() {
+            self.watch_running_roblox();
+            self.add_log("Stop Roblox before installing");
+            return;
+        }
         if kind != JobKind::Install && self.watch_running_roblox() {
             return;
         }
@@ -438,6 +449,29 @@ impl Launcher {
                 self.add_log(status);
             }
             Err(error) => self.failure(format!("{error:#}")),
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.ready && self.running(JobKind::Roblox)
+    }
+
+    fn leaves_while_playing(&mut self) -> bool {
+        let just_started = self.playing() && self.job.as_ref().is_some_and(process::Job::started_here);
+        if !just_started || self.stays_open {
+            return false;
+        }
+        match self.settings.while_playing() {
+            WhilePlaying::StayOpen => false,
+            WhilePlaying::Close => true,
+            WhilePlaying::ReopenAfter => match reopen::watch_for_the_end() {
+                Ok(()) => true,
+                Err(error) => {
+                    self.stays_open = true;
+                    self.add_log(&format!("{error:#}"));
+                    false
+                }
+            },
         }
     }
 
@@ -720,6 +754,7 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     }
 
     let _restore = RestoreTerminal;
+    let _open = reopen::mark_open()?;
     let mut terminal = ratatui::try_init()?;
     let mut launcher = Launcher::new(library);
     launcher.check_for_roblox_update();
@@ -736,7 +771,7 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
             launcher.start(JobKind::Roblox);
         }
         Start::Menu if launcher.settings.start_roblox && launcher.library().is_some() => launcher.start(JobKind::Roblox),
-        Start::Menu => {}
+        Start::Menu | Start::Returning => {}
     }
     let start = Instant::now();
     let color = std::env::var_os("NO_COLOR").is_none();
@@ -744,8 +779,11 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
         launcher.look_for_running_roblox();
         launcher.poll_job();
         launcher.poll_roblox_update();
+        if launcher.leaves_while_playing() {
+            return Ok(());
+        }
         terminal.draw(|frame| view::draw(frame, &launcher, start.elapsed(), color))?;
-        if !wait_for_terminal(FRAME_INTERVAL) {
+        if !wait_for_terminal(if launcher.playing() { PLAYING_FRAME_INTERVAL } else { FRAME_INTERVAL }) {
             break;
         }
         while event::poll(Duration::ZERO)? {

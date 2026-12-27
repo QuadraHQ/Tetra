@@ -32,12 +32,12 @@ fn write_or_remove(name: &str, wanted: Option<String>) -> Result<()> {
 }
 
 pub fn set_menu_entry(enabled: bool) -> Result<()> {
-    let executable = std::env::current_exe()?;
+    let executable = crate::directories::executable()?;
     write_or_remove(MENU, enabled.then(|| entry(&executable, " tui", "")))
 }
 
 pub fn set_link_handler(enabled: bool) -> Result<()> {
-    let executable = std::env::current_exe()?;
+    let executable = crate::directories::executable()?;
     let extra = format!("NoDisplay=true\nMimeType={};\n", LINK_TYPES.join(";"));
     write_or_remove(LINKS, enabled.then(|| entry(&executable, " open %u", &extra)))?;
     if enabled {

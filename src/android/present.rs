@@ -9,6 +9,7 @@ use crate::log;
 use crate::overlay::desktop::{self, Shown};
 use crate::overlay::gpu::GpuSensors;
 use crate::overlay::painter::{self, Painter, Source};
+use crate::overlay::panel::Panel;
 use crate::window;
 
 const FENCE_TIMEOUT: u64 = 2_000_000_000;
@@ -62,6 +63,7 @@ struct HostChain {
     owner: u64,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
+    rendered: Vec<vk::Semaphore>,
     painter: PainterState,
     extent: vk::Extent2D,
     window_size: Option<(u32, u32)>,
@@ -121,9 +123,8 @@ struct ProxyImage {
     memory: vk::DeviceMemory,
     in_flight: vk::Fence,
     host_acquired: vk::Semaphore,
-    copied: vk::Semaphore,
     commands: vk::CommandBuffer,
-    input_bar: Option<Staging>,
+    text: Option<PanelBuffer>,
     panel: Option<PanelBuffer>,
 }
 
@@ -196,41 +197,41 @@ impl Drop for Staging {
     }
 }
 
-fn swaps_red_and_blue(format: vk::Format) -> bool {
-    matches!(format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB)
-}
-
-fn stage_input_bar(context: &DeviceContext, image: &mut ProxyImage, width: u32, format: vk::Format) -> Option<(vk::Buffer, u32)> {
-    let bar = super::input_bar::current(width, swaps_red_and_blue(format))?;
-    let size = bar.pixels.len() as u64;
-    if image.input_bar.as_ref().is_none_or(|s| s.size < size) {
-        image.input_bar = Staging::new(context, size).ok();
+fn stage_panel(context: &DeviceContext, slot: &mut Option<PanelBuffer>, panel: &Panel, contents: PanelContents) -> Result<(), vk::Result> {
+    if slot.as_ref().is_some_and(|buffer| buffer.contents == Some(contents)) {
+        return Ok(());
     }
-    let staging = image.input_bar.as_mut()?;
-    staging.write(&bar.pixels);
-    Some((staging.buffer, bar.height))
-}
-
-fn stage_panel(context: &DeviceContext, image: &mut ProxyImage, shown: &Shown, extent: vk::Extent2D, format: vk::Format) -> Result<([f32; 2], [f32; 2]), vk::Result> {
-    let display_scale = window::surface().map_or(1.0, |surface| surface.scale());
-    let (origin, scale) = shown.placement((extent.width, extent.height), display_scale);
-    let size = [shown.panel.extent.width as f32 * scale, shown.panel.extent.height as f32 * scale];
-    let contents = PanelContents { revision: shown.revision, origin, scale, format };
-    if image.panel.as_ref().is_some_and(|panel| panel.contents == Some(contents)) {
-        return Ok((origin, size));
-    }
-    let bytes = painter::buffer_bytes(origin, scale, format, shown.panel.extent, &shown.panel.pixels);
-    let buffer = match image.panel.take().filter(|panel| panel.staging.size >= bytes.len() as u64) {
-        Some(buffer) => image.panel.insert(buffer),
+    let bytes = painter::buffer_bytes(contents.origin, contents.scale, contents.format, panel.extent, &panel.pixels);
+    let buffer = match slot.take().filter(|buffer| buffer.staging.size >= bytes.len() as u64) {
+        Some(buffer) => slot.insert(buffer),
         None => {
             let staging = Staging::new(context, bytes.len() as u64)?;
             let source = Source::new(&context.device, staging.buffer)?;
-            image.panel.insert(PanelBuffer { source, staging, contents: None })
+            slot.insert(PanelBuffer { source, staging, contents: None })
         }
     };
     buffer.staging.write(&bytes);
     buffer.contents = Some(contents);
-    Ok((origin, size))
+    Ok(())
+}
+
+fn drawn_size(panel: &Panel, scale: f32) -> [f32; 2] {
+    [panel.extent.width as f32 * scale, panel.extent.height as f32 * scale]
+}
+
+fn stage_overlay(context: &DeviceContext, image: &mut ProxyImage, shown: &Shown, extent: vk::Extent2D, format: vk::Format) -> Option<([f32; 2], [f32; 2])> {
+    let display_scale = window::surface().map_or(1.0, |surface| surface.scale());
+    let (origin, scale) = shown.placement((extent.width, extent.height), display_scale);
+    let contents = PanelContents { revision: shown.revision, origin, scale, format };
+    stage_panel(context, &mut image.panel, &shown.panel, contents).ok()?;
+    Some((origin, drawn_size(&shown.panel, scale)))
+}
+
+fn stage_text(context: &DeviceContext, image: &mut ProxyImage, source: Option<(vk::Extent2D, [f32; 2])>, extent: vk::Extent2D, format: vk::Format) -> Option<([f32; 2], [f32; 2])> {
+    let shown = super::text_overlay::current(extent, source)?;
+    let contents = PanelContents { revision: shown.revision, origin: shown.origin, scale: shown.scale, format };
+    stage_panel(context, &mut image.text, &shown.panel, contents).ok()?;
+    Some((shown.origin, drawn_size(&shown.panel, shown.scale)))
 }
 
 impl HostChain {
@@ -308,6 +309,9 @@ fn destroy_host_chain(mut host: HostChain) {
         let _ = host.context.device.device_wait_idle();
         host.painter = PainterState::Unused;
         host.context.swapchain_fn.destroy_swapchain(host.swapchain, None);
+        for &semaphore in &host.rendered {
+            host.context.device.destroy_semaphore(semaphore, None);
+        }
     }
 }
 
@@ -352,6 +356,13 @@ fn build_host_chain(window_chain: &mut Option<HostChain>, proxy: &Proxy, window_
             return Err(error);
         }
     };
+    let rendered = match images.iter().map(|_| unsafe { context.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }).collect::<Result<Vec<_>, _>>() {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            unsafe { context.swapchain_fn.destroy_swapchain(swapchain, None) };
+            return Err(error);
+        }
+    };
     log!("present: window swapchain {}x{} with {} images", extent.width, extent.height, images.len());
     *window_chain = Some(HostChain {
         context: context.clone(),
@@ -359,6 +370,7 @@ fn build_host_chain(window_chain: &mut Option<HostChain>, proxy: &Proxy, window_
         owner: proxy.handle,
         swapchain,
         images,
+        rendered,
         painter: PainterState::Unused,
         extent,
         window_size,
@@ -401,9 +413,8 @@ fn create_proxy_images(context: &DeviceContext, info: &vk::SwapchainCreateInfoKH
             memory,
             in_flight: unsafe { context.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)? },
             host_acquired: unsafe { context.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? },
-            copied: unsafe { context.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? },
             commands,
-            input_bar: None,
+            text: None,
             panel: None,
         });
     }
@@ -479,10 +490,9 @@ fn destroy_proxy_resources(proxy: &mut Proxy) {
         for image in &mut proxy.images {
             context.device.destroy_fence(image.in_flight, None);
             context.device.destroy_semaphore(image.host_acquired, None);
-            context.device.destroy_semaphore(image.copied, None);
             context.device.destroy_image(image.image, None);
             context.device.free_memory(image.memory, None);
-            image.input_bar = None;
+            image.text = None;
             image.panel = None;
         }
         context.device.destroy_command_pool(proxy.command_pool, None);
@@ -586,7 +596,6 @@ fn record_copy(
     (source, source_extent, source_layout): (vk::Image, vk::Extent2D, vk::ImageLayout),
     target: vk::Image,
     target_extent: vk::Extent2D,
-    input_bar: Option<(vk::Buffer, u32)>,
     paint_panel: impl FnOnce(vk::CommandBuffer),
 ) -> Result<(), vk::Result> {
     let device = &context.device;
@@ -621,13 +630,6 @@ fn record_copy(
             &[region],
             vk::Filter::LINEAR,
         );
-        if let Some((buffer, height)) = input_bar.filter(|(_, h)| *h <= target_extent.height) {
-            let copy = vk::BufferImageCopy::default()
-                .image_subresource(layers)
-                .image_offset(vk::Offset3D { x: 0, y: (target_extent.height - height) as i32, z: 0 })
-                .image_extent(vk::Extent3D { width: target_extent.width, height, depth: 1 });
-            device.cmd_copy_buffer_to_image(commands, buffer, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
-        }
         paint_panel(commands);
         device.cmd_pipeline_barrier(
             commands,
@@ -730,9 +732,9 @@ fn rest_in_background() {
 fn present_one(proxy: &mut Proxy, queue: vk::Queue, index: usize, waits: &[vk::Semaphore]) -> vk::Result {
     let context = proxy.context.clone();
     *context.last_queue.lock().unwrap_or_else(|e| e.into_inner()) = queue;
-    let (image, host_acquired, copied, in_flight, commands) = {
+    let (image, host_acquired, in_flight, commands) = {
         let i = &proxy.images[index];
-        (i.image, i.host_acquired, i.copied, i.in_flight, i.commands)
+        (i.image, i.host_acquired, i.in_flight, i.commands)
     };
     let mirrored = crate::xr::mirror_source(context.device.handle());
     if mirrored.is_some() && !mirror_due(crate::launcher::live().mirror()) {
@@ -751,17 +753,22 @@ fn present_one(proxy: &mut Proxy, queue: vk::Queue, index: usize, waits: &[vk::S
     let panel = (!crate::xr::active())
         .then(|| desktop::next_frame((host.extent.width, host.extent.height), || GpuSensors::for_vulkan_device(&context.loaded_instance, context.physical)))
         .flatten()
-        .and_then(|shown| stage_panel(&context, &mut proxy.images[index], &shown, host.extent, proxy.config.format).ok());
-    let input_bar = stage_input_bar(&context, &mut proxy.images[index], host.extent.width, proxy.config.format);
+        .and_then(|shown| stage_overlay(&context, &mut proxy.images[index], &shown, host.extent, proxy.config.format));
     let source = mirrored.unwrap_or((image, proxy.extent, vk::ImageLayout::PRESENT_SRC_KHR));
     let extent = host.extent;
-    let painting = panel.zip(host.painter_if(panel.is_some())).zip(proxy.images[index].panel.as_ref());
+    let roblox_picture = mirrored.is_none().then_some((proxy.extent, [0.0, 0.0]));
+    let text = stage_text(&context, &mut proxy.images[index], roblox_picture, extent, proxy.config.format);
+    let painter = host.painter_if(panel.is_some() || text.is_some());
+    let images = &proxy.images[index];
     let paint_panel = |commands| {
-        if let Some((((origin, size), painter), buffer)) = painting {
-            painter.record(commands, host_index as usize, &buffer.source, origin, size);
+        let Some(painter) = painter else { return };
+        for (placement, buffer) in [(text, &images.text), (panel, &images.panel)] {
+            if let Some(((origin, size), buffer)) = placement.zip(buffer.as_ref()) {
+                painter.record(commands, host_index as usize, &buffer.source, origin, size);
+            }
         }
     };
-    if let Err(error) = record_copy(&context, commands, source, host_image, extent, input_bar, paint_panel) {
+    if let Err(error) = record_copy(&context, commands, source, host_image, extent, paint_panel) {
         return error;
     }
     let mut wait_semaphores = waits.to_vec();
@@ -769,7 +776,7 @@ fn present_one(proxy: &mut Proxy, queue: vk::Queue, index: usize, waits: &[vk::S
     let mut stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     stages.push(vk::PipelineStageFlags::TRANSFER);
     let command_buffers = [commands];
-    let signals = [copied];
+    let signals = [host.rendered[host_index as usize]];
     let submit = vk::SubmitInfo::default()
         .wait_semaphores(&wait_semaphores)
         .wait_dst_stage_mask(&stages)

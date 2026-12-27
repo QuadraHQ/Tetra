@@ -136,9 +136,14 @@ impl Drop for Staged {
     }
 }
 
+fn starts(program: &Path) -> bool {
+    let status = std::process::Command::new(program).arg("--version").stdout(std::process::Stdio::null()).status();
+    status.is_ok_and(|status| status.success())
+}
+
 fn install(release: &Release, progress: &dyn Fn(f32)) -> Result<()> {
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let staged = Staged(executable.with_extension("update"));
+    let executable = crate::directories::executable()?.canonicalize()?;
+    let staged = Staged(executable.with_extension(format!("{}.update", std::process::id())));
     let agent = agent(DOWNLOAD_TIMEOUT);
     let checksum = agent.get(&release.checksum_url).call()?.body_mut().read_to_string()?;
     let expected = expected_digest(&checksum)?;
@@ -149,6 +154,7 @@ fn install(release: &Release, progress: &dyn Fn(f32)) -> Result<()> {
     drop(file);
     ensure!(digest_of(&staged.0)? == expected, "the downloaded update does not match its SHA-256");
     fs::set_permissions(&staged.0, fs::Permissions::from_mode(0o755))?;
+    ensure!(starts(&staged.0), "the downloaded update does not start on this computer");
     fs::rename(&staged.0, &executable).context("replacing the running program")?;
     Ok(())
 }
@@ -205,7 +211,7 @@ pub fn at_launch(splash: &Splash) -> bool {
 
 pub fn restart() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let error = std::process::Command::new(std::env::current_exe()?)
+    let error = std::process::Command::new(crate::directories::executable()?)
         .args(std::env::args_os().skip(1))
         .env(UPDATED_VARIABLE, "1")
         .exec();

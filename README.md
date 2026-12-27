@@ -42,6 +42,10 @@ logs.
 Once Roblox has started you can press `q` or close the terminal, and Roblox keeps
 running. Open `tetra` again to see its status, logs and session time, or to stop it.
 
+The **while playing** setting on the launcher page can do this for you: `close`
+quits the launcher once Roblox is running, and `reopen after` also opens it again
+in a new terminal window when Roblox closes. It uses `$TERMINAL` if set.
+
 Settings are grouped in the sidebar. The selected row explains itself, `•` marks
 a changed value, and `r` restores the default.
 

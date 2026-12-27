@@ -186,7 +186,9 @@ pub fn client_settings() -> Result<String> {
     match fetch() {
         Ok(body) => {
             std::fs::create_dir_all(cache_dir())?;
-            std::fs::write(&cached, &body)?;
+            let partial = cached.with_extension(format!("{}.new", std::process::id()));
+            std::fs::write(&partial, &body)?;
+            std::fs::rename(&partial, &cached)?;
             log!("settings: fetched {} bytes of client settings", body.len());
             Ok(body)
         }

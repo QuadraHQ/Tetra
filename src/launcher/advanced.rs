@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -92,8 +93,20 @@ impl Advanced {
         if cfg!(test) {
             return Self::default();
         }
-        let stored = fs::read(path()).ok().and_then(|contents| serde_json::from_slice::<Value>(&contents).ok()).unwrap_or_default();
-        Self(TEXT_SETTINGS.iter().filter_map(|setting| Some((setting.key, stored[setting.key].as_str()?.to_owned()))).collect())
+        Self::load_from(&path()).unwrap_or_else(|error| {
+            crate::log!("settings: {error:#}");
+            Self::default()
+        })
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        let contents = match fs::read(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let stored: Value = serde_json::from_slice(&contents).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self(TEXT_SETTINGS.iter().filter_map(|setting| Some((setting.key, stored[setting.key].as_str()?.to_owned()))).collect()))
     }
 
     pub(super) fn text(&self, key: &str) -> &str {
@@ -103,7 +116,7 @@ impl Advanced {
     pub(super) fn set(&mut self, setting: &TextSetting, text: &str) -> Result<()> {
         let text = text.trim();
         (setting.check)(text)?;
-        let mut changed = self.clone();
+        let mut changed = if cfg!(test) { self.clone() } else { Self::load_from(&path())? };
         changed.0.retain(|(key, _)| *key != setting.key);
         changed.0.push((setting.key, text.to_owned()));
         let stored: Map<String, Value> = changed.0.iter().map(|(key, text)| ((*key).to_owned(), Value::from(text.as_str()))).collect();

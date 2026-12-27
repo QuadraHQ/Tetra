@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &Launcher, elapsed: Duration, color: boo
         return;
     }
 
-    let angle = if app.failed { 0.0 } else { app.settings.animation_speed() * elapsed.as_secs_f32() / crate::splash::SECONDS_PER_TURN * TAU };
+    let angle = if app.failed || app.playing() { 0.0 } else { app.settings.animation_speed() * elapsed.as_secs_f32() / crate::splash::SECONDS_PER_TURN * TAU };
     if app.shows_loading_screen() {
         loading_view(frame, area, app, angle, theme);
         return;

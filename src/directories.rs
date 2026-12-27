@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 pub const NAME: &str = "tetra";
 const NAME_BEFORE_0_4: &str = "quadrahq-vr";
 pub const RUNTIME_LOCK: &str = ".runtime.lock";
+const REPLACED_MARK: &str = " (deleted)";
 
 fn home(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable)
@@ -21,6 +22,17 @@ pub fn data_home() -> PathBuf {
 
 pub fn config_home() -> PathBuf {
     home("XDG_CONFIG_HOME", ".config")
+}
+
+fn installed_path(running: PathBuf) -> PathBuf {
+    match running.to_str().and_then(|path| path.strip_suffix(REPLACED_MARK)) {
+        Some(path) if !running.exists() => PathBuf::from(path),
+        _ => running,
+    }
+}
+
+pub fn executable() -> io::Result<PathBuf> {
+    std::env::current_exe().map(installed_path)
 }
 
 fn in_use(directory: &Path) -> bool {
@@ -49,6 +61,12 @@ pub fn adopt_quadra_vr() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_program_is_found_where_it_was_installed() {
+        assert_eq!(installed_path("/nowhere/tetra (deleted)".into()), Path::new("/nowhere/tetra"));
+        assert_eq!(installed_path("/nowhere/tetra".into()), Path::new("/nowhere/tetra"));
+    }
 
     #[test]
     fn old_directories_move_once_and_never_replace_new_ones_or_a_running_game() {

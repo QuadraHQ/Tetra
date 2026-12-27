@@ -83,7 +83,7 @@ impl Job {
             reader.set_nonblocking(true)?;
             (Output::Pipe(reader), OwnedFd::from(writer.try_clone()?), OwnedFd::from(writer))
         };
-        let executable = std::env::current_exe()?;
+        let executable = crate::directories::executable()?;
         let mut command = if kind == JobKind::Roblox {
             let limiter = find_program("systemd-run");
             if settings.memory_limit_gib().is_some() && limiter.is_none() {
@@ -160,6 +160,10 @@ impl Job {
             stopped_elsewhere: false,
             closed: false,
         }
+    }
+
+    pub fn started_here(&self) -> bool {
+        self.child.is_some()
     }
 
     pub fn elapsed(&self) -> Duration {

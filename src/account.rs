@@ -9,6 +9,8 @@ use crate::{device, log};
 const SESSION_COOKIE: &str = ".ROBLOSECURITY";
 const ROBLOX_DOMAIN: &str = "roblox.com";
 const AUTHENTICATED_USER_URL: &str = "https://users.roblox.com/v1/users/authenticated";
+const ATTEMPTS: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 const COOKIES_FILE_OVERRIDE: &str = "TETRA_COOKIES_FILE";
 
 pub struct Account {
@@ -129,9 +131,22 @@ fn cookie_header(file: &Path) -> Option<String> {
     cookies.iter().any(|c| c.starts_with(&format!("{SESSION_COOKIE}="))).then(|| cookies.join("; "))
 }
 
+fn is_temporary(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
 fn authenticated_user(cookie_header: &str) -> Result<(i64, String, String)> {
     let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().new_agent();
-    let mut response = agent.get(AUTHENTICATED_USER_URL).header("Cookie", cookie_header).header("User-Agent", device::user_agent()).call()?;
+    let ask = || agent.get(AUTHENTICATED_USER_URL).header("Cookie", cookie_header).header("User-Agent", device::user_agent()).call();
+    let mut response = ask();
+    for _ in 1..ATTEMPTS {
+        if response.as_ref().is_ok_and(|answer| !is_temporary(answer.status().as_u16())) {
+            break;
+        }
+        std::thread::sleep(RETRY_DELAY);
+        response = ask();
+    }
+    let mut response = response?;
     if response.status() != 200 {
         bail!("Roblox answered {} for the saved sign-in", response.status());
     }

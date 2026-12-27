@@ -44,6 +44,12 @@ pub fn set_waker(proxy: EventLoopProxy<()>) {
     let _ = WAKER.set(proxy);
 }
 
+pub fn wake() {
+    if let Some(waker) = WAKER.get() {
+        let _ = waker.send_event(());
+    }
+}
+
 pub fn hand_window_to_roblox() {
     if !SHOWING.swap(false, Ordering::Relaxed) {
         return;

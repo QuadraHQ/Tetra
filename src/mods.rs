@@ -16,6 +16,7 @@ const FONT: &str = "fonts/TetraFont.ttf";
 const FONT_ASSET: &str = "rbxasset://fonts/TetraFont.ttf";
 const REMOVED_MARK: &str = "_Delete";
 const README_NAME: &str = "README.txt";
+const DEEPEST_FOLDER: usize = 32;
 const README: &str = "Files here replace Roblox's own content files.\nFor example: textures/Cursors/KeyboardMouse/ArrowCursor.png\nName a file like sky_Delete.png to remove Roblox's sky.png.\n";
 
 macro_rules! cursor {
@@ -104,10 +105,13 @@ fn font_changes(content: &Path, font: Vec<u8>) -> Result<Vec<Change>> {
 }
 
 fn folder_changes(folder: &Path, inside: &Path, changes: &mut Vec<Change>) -> io::Result<()> {
+    if inside.components().count() > DEEPEST_FOLDER {
+        return Err(io::Error::other("the folders go too deep; a link may lead back to itself"));
+    }
     for entry in fs::read_dir(folder.join(inside))? {
         let entry = entry?;
         let name = inside.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if entry.path().is_dir() {
             folder_changes(folder, &name, changes)?;
         } else if name != Path::new(README_NAME) {
             changes.push(match without_removed_mark(&name) {

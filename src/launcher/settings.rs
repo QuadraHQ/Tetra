@@ -22,6 +22,7 @@ pub struct Settings {
     pub(super) overlay: OverlaySettings,
     pub(super) in_game: InGame,
     pub(super) start_roblox: bool,
+    while_playing: usize,
     pub(super) logo: bool,
     pub(super) rounded: bool,
     pub(super) compact: bool,
@@ -77,6 +78,7 @@ impl Default for Settings {
             overlay: OverlaySettings::default(),
             in_game: InGame::default(),
             start_roblox: false,
+            while_playing: 0,
             logo: true,
             rounded: true,
             compact: false,
@@ -223,6 +225,7 @@ pub(super) const SECTIONS: [Section; 7] = [
         title: "launcher",
         rows: &[
             toggle("start_roblox", "start roblox", "launch roblox as soon as tetra opens", |s| &mut s.start_roblox),
+            choice("while_playing", "while playing", "close the launcher once roblox runs. reopen brings it back afterwards", |s| &mut s.while_playing, &["stay open", "close", "reopen after"]),
             toggle("menu_entry", "app menu entry", "list tetra with your other apps", |s| &mut s.menu_entry),
             toggle("link_handler", "roblox links", "open the play button on roblox.com with tetra", |s| &mut s.link_handler),
             choice("accent", "accent", "color of the launcher", |s| &mut s.accent, &["tetra", "ocean", "forest", "sunset", "mono"]),
@@ -308,7 +311,18 @@ fn path() -> PathBuf {
     config_dir().join("launcher.json")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WhilePlaying {
+    StayOpen,
+    Close,
+    ReopenAfter,
+}
+
 impl Settings {
+    pub(super) fn while_playing(self) -> WhilePlaying {
+        [WhilePlaying::StayOpen, WhilePlaying::Close, WhilePlaying::ReopenAfter][self.while_playing]
+    }
+
     pub fn load() -> Result<Self> {
         Self::load_from(&path())
     }
@@ -343,7 +357,15 @@ impl Settings {
     }
 
     pub(super) fn save(self) -> Result<()> {
-        replace_file(&path(), &self.to_json().to_string())
+        self.save_to(&path())
+    }
+
+    fn save_to(self, path: &Path) -> Result<()> {
+        let mut stored = fs::read(path).ok().and_then(|contents| serde_json::from_slice::<Map<String, Value>>(&contents).ok()).unwrap_or_default();
+        if let Value::Object(known) = self.to_json() {
+            stored.extend(known);
+        }
+        replace_file(path, &Value::Object(stored).to_string())
     }
 
     pub fn in_game(self) -> InGame {

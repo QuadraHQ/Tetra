@@ -70,6 +70,45 @@ pub struct FocusedTextBox {
     pub cursor: usize,
     pub multiline: bool,
     pub hidden: bool,
+    pub style: Option<TextBoxStyle>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextBoxStyle {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub font_size: f32,
+    pub x_alignment: i32,
+    pub y_alignment: i32,
+    pub color: [u8; 4],
+    pub wrapped: bool,
+    pub padding: [f32; 4],
+}
+
+fn argb(color: u32) -> [u8; 4] {
+    let [alpha, red, green, blue] = color.to_be_bytes();
+    [red, green, blue, if alpha == 0 { 0xff } else { alpha }]
+}
+
+fn text_box_style(info: crate::jni::heap::Handle) -> Option<TextBoxStyle> {
+    let number = |name: &str| text_box_info_field(info, name).map(|value| value.as_f64() as f32);
+    let whole = |name: &str| text_box_info_field(info, name).map(|value| value.as_i64());
+    let style = TextBoxStyle {
+        x: number("x")?,
+        y: number("y")?,
+        width: number("width")?,
+        height: number("height")?,
+        font_size: number("fontSize")?,
+        x_alignment: whole("xAlignment")? as i32,
+        y_alignment: whole("yAlignment")? as i32,
+        color: argb(whole("textColor")? as u32),
+        wrapped: whole("textWrapped")? != 0,
+        padding: [number("paddingLeft")?, number("paddingTop")?, number("paddingRight")?, number("paddingBottom")?],
+    };
+    let usable = style.width >= 1.0 && style.height >= 1.0 && style.width <= 8192.0 && style.height <= 8192.0 && style.font_size >= 4.0;
+    usable.then_some(style)
 }
 
 const PASSWORD: i32 = 5;
@@ -156,8 +195,9 @@ fn show_keyboard(call: &Call) -> Value {
         cursor,
         multiline: text_box_info_field(call.arg(3).as_handle(), "multiline").is_some_and(|m| m.as_bool()),
         hidden: hides_text(call.arg(3).as_handle()),
+        style: text_box_style(call.arg(3).as_handle()),
     };
-    crate::log!("roblox: text box {} focused", text_box.id);
+    crate::log!("roblox: text box {} focused, {:?}", text_box.id, text_box.style);
     *FOCUSED_TEXT_BOX.lock().unwrap_or_else(|e| e.into_inner()) = Some(text_box);
     Value::Void
 }

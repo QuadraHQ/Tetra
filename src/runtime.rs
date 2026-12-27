@@ -126,11 +126,11 @@ fn set_directories() -> Result<()> {
     Ok(())
 }
 
-fn start_engine(splash: &Splash) -> Result<()> {
+fn start_engine(splash: &Splash, client_settings: std::thread::JoinHandle<Result<String>>) -> Result<()> {
     set_directories()?;
     splash.set_progress(0.5);
     splash.set_status("fetching Roblox client settings");
-    let client_settings = settings::client_settings()?;
+    let client_settings = client_settings.join().map_err(|_| anyhow::anyhow!("fetching the client settings crashed"))??;
     splash.set_status("applying client settings");
     let overrides = settings::local_overrides(crate::vr_device::active());
     let status = call_native(
@@ -422,7 +422,10 @@ type MouseButton = extern "C" fn(*mut jni::Env, Handle, f32, f32, u8, i32);
 type MouseWheel = extern "C" fn(*mut jni::Env, Handle, f32, f32, f32);
 type KeyEvent = extern "C" fn(*mut jni::Env, Handle, u8, i32, i32, u8);
 
+type MouseLocked = extern "C" fn(*mut jni::Env, Handle) -> u8;
+
 struct Input {
+    mouse_locked: Option<MouseLocked>,
     mouse_move: MouseMove,
     mouse_button: MouseButton,
     mouse_wheel: MouseWheel,
@@ -435,6 +438,7 @@ impl Input {
     fn new() -> Result<Input> {
         unsafe {
             Ok(Input {
+                mouse_locked: native_address(INPUT_CLASS, "nativeGetMainWindowIsMouseLockedCenter").ok().map(|address| std::mem::transmute::<usize, MouseLocked>(address)),
                 mouse_move: std::mem::transmute::<usize, MouseMove>(native_address(INPUT_CLASS, "nativePassMouseMove")?),
                 mouse_button: std::mem::transmute::<usize, MouseButton>(native_address(INPUT_CLASS, "nativePassMouseButton")?),
                 mouse_wheel: std::mem::transmute::<usize, MouseWheel>(native_address(INPUT_CLASS, "nativePassMouseWheel")?),
@@ -526,7 +530,6 @@ fn edit_text_box(event: &InputEvent) -> Result<bool> {
             }
             Ok(true)
         }
-        InputEvent::Key { pressed: false, keycode, .. } => Ok(*keycode != KEY_ESCAPE),
         _ => Ok(false),
     }
 }
@@ -621,6 +624,8 @@ fn pump_main_looper(duration: std::time::Duration) {
     log!("runtime: pumped the main looper, {callbacks} rounds of callbacks");
 }
 
+const MOUSE_LOCK_CHECK_MS: i32 = 50;
+
 fn run_ui_loop(surface: Handle) -> Result<()> {
     let looper = android::looper::prepare_for_current_thread();
     const WINDOW_EVENTS: i32 = 1;
@@ -628,7 +633,10 @@ fn run_ui_loop(surface: Handle) -> Result<()> {
     let input = Input::new()?;
     let mut scene = Scene::App;
     loop {
-        let ident = jni::releasing_locals(|| unsafe { android::looper::poll_once(-1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) });
+        if let Some(mouse_locked) = input.mouse_locked {
+            window::set_mouse_lock(scene == Scene::Experience && mouse_locked(jni::java_env(), input.input_class) != 0);
+        }
+        let ident = jni::releasing_locals(|| unsafe { android::looper::poll_once(MOUSE_LOCK_CHECK_MS, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) });
         if ident != WINDOW_EVENTS {
             continue;
         }
@@ -667,8 +675,10 @@ fn boot(library: &Path, splash: &Splash) -> Result<Handle> {
     std::fs::create_dir_all(&device::get().data_dir)?;
     std::env::set_current_dir(&device::get().data_dir)?;
     android::looper::prepare_for_current_thread();
+    let client_settings = std::thread::spawn(settings::client_settings);
+    std::thread::spawn(crate::account::get);
     load_roblox(library, splash)?;
-    start_engine(splash)?;
+    start_engine(splash, client_settings)?;
     create_data_model(splash)?;
     let surface = jni::keep_forever(android::window::new_surface_object());
     pump_main_looper(std::time::Duration::from_millis(500));

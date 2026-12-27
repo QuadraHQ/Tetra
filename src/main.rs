@@ -114,8 +114,10 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [] if launcher::available() && std::env::var_os("TETRA_NO_SPLASH").is_none() => return launcher::run(None, launcher::Start::Menu),
         [command] if command == "tui" => return launcher::run(None, launcher::Start::Menu),
-        [command, library] if command == "tui" => return launcher::run(Some(Path::new(library).to_path_buf()), launcher::Start::Menu),
+        [command, library] if command == "tui" && library != "--returning" => return launcher::run(Some(Path::new(library).to_path_buf()), launcher::Start::Menu),
         [command, link] if command == "open" => return launcher::run(None, launcher::Start::Roblox(desktop_entry::place_in_link(link))),
+        [command, returning] if command == "tui" && returning == "--returning" => return launcher::run(None, launcher::Start::Returning),
+        [command] if command == "reopen" => return launcher::reopen_when_roblox_closes(),
         [command] if command == "launcher-clear-data" => return launcher::clear(launcher::ALL_DATA),
         [command] if command == "launcher-clear-cache" => return launcher::clear(launcher::CACHE),
         _ => {}

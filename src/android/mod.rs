@@ -3,7 +3,7 @@ mod assets;
 mod configuration;
 pub mod keycodes;
 pub mod looper;
-mod input_bar;
+mod text_overlay;
 mod present;
 pub mod vulkan;
 pub mod window;
