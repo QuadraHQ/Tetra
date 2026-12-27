@@ -1,4 +1,6 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use super::field::{Setting, choice, toggle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct OverlaySettings {
@@ -51,117 +53,48 @@ impl Default for OverlaySettings {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Field {
-    Toggle(fn(&mut OverlaySettings) -> &mut bool),
-    Choice(fn(&mut OverlaySettings) -> &mut usize, &'static [&'static str]),
-}
-
-impl Field {
-    fn value(self, mut settings: OverlaySettings) -> &'static str {
-        match self {
-            Self::Toggle(field) => super::on_off(*field(&mut settings)),
-            Self::Choice(field, choices) => choices[*field(&mut settings)],
-        }
-    }
-
-    fn change(self, settings: &mut OverlaySettings, backwards: bool) {
-        match self {
-            Self::Toggle(field) => {
-                let enabled = field(settings);
-                *enabled = !*enabled;
-            }
-            Self::Choice(field, choices) => {
-                let selected = field(settings);
-                *selected = super::cycle(*selected, choices.len(), backwards);
-            }
-        }
-    }
-}
-
-const OPTIONS: &[(&str, &str, Field)] = &[
-    ("enabled", "enabled", Field::Toggle(|s| &mut s.enabled)),
-    ("fps", "fps", Field::Toggle(|s| &mut s.fps)),
-    ("fps_graph", "fps graph", Field::Toggle(|s| &mut s.fps_graph)),
-    ("frame_time", "frame time", Field::Toggle(|s| &mut s.frame_time)),
-    ("frame_graph", "frame time graph", Field::Toggle(|s| &mut s.frame_graph)),
-    ("slow_frame", "p99 frame time", Field::Toggle(|s| &mut s.slow_frame)),
-    ("cpu", "process cpu", Field::Toggle(|s| &mut s.cpu)),
-    ("ram", "process ram", Field::Toggle(|s| &mut s.ram)),
-    ("gpu", "gpu load", Field::Toggle(|s| &mut s.gpu)),
-    ("vram", "gpu vram", Field::Toggle(|s| &mut s.vram)),
-    ("gpu_temperature", "gpu temperature", Field::Toggle(|s| &mut s.gpu_temperature)),
-    ("refresh_rate", "headset refresh", Field::Toggle(|s| &mut s.refresh_rate)),
-    ("eye_resolution", "eye resolution", Field::Toggle(|s| &mut s.eye_resolution)),
-    (
-        "graph_history",
-        "graph history",
-        Field::Choice(|s| &mut s.graph_history, &["10s", "30s", "60s"]),
-    ),
-    (
-        "visibility",
-        "visibility",
-        Field::Choice(|s| &mut s.visibility, &["look down", "always"]),
-    ),
-    (
-        "glance_depth",
-        "look angle",
-        Field::Choice(|s| &mut s.glance_depth, &["shallow", "normal", "deep"]),
-    ),
-    (
-        "position",
-        "position",
-        Field::Choice(|s| &mut s.position, &["left", "center", "right"]),
-    ),
-    ("size", "size", Field::Choice(|s| &mut s.size, &["small", "medium", "large"])),
-    ("transparent", "transparent", Field::Toggle(|s| &mut s.transparent)),
-    ("logo", "quadra logo", Field::Toggle(|s| &mut s.logo)),
+const OPTIONS: &[Setting<OverlaySettings>] = &[
+    toggle("enabled", "enabled", "show the performance panel in the headset", |s| &mut s.enabled),
+    toggle("fps", "fps", "frames shown each second", |s| &mut s.fps),
+    toggle("fps_graph", "fps graph", "frame rate over time", |s| &mut s.fps_graph),
+    toggle("frame_time", "frame time", "average time to make one frame", |s| &mut s.frame_time),
+    toggle("frame_graph", "frame time graph", "frame time over time", |s| &mut s.frame_graph),
+    toggle("slow_frame", "p99 frame time", "the slowest one percent of recent frames", |s| &mut s.slow_frame),
+    toggle("cpu", "process cpu", "processor use of the runtime", |s| &mut s.cpu),
+    toggle("ram", "process ram", "memory use of the runtime", |s| &mut s.ram),
+    toggle("gpu", "gpu load", "graphics card load", |s| &mut s.gpu),
+    toggle("vram", "gpu vram", "graphics memory in use", |s| &mut s.vram),
+    toggle("gpu_temperature", "gpu temperature", "graphics card temperature", |s| &mut s.gpu_temperature),
+    toggle("refresh_rate", "headset refresh", "refresh rate the headset runs at", |s| &mut s.refresh_rate),
+    toggle("eye_resolution", "eye resolution", "resolution of each eye", |s| &mut s.eye_resolution),
+    choice("graph_history", "graph history", "how far back the graphs go", |s| &mut s.graph_history, &["10s", "30s", "60s"]),
+    choice("visibility", "visibility", "show the panel when you look down, or always", |s| &mut s.visibility, &["look down", "always"]),
+    choice("glance_depth", "look angle", "how far down you look to see the panel", |s| &mut s.glance_depth, &["shallow", "normal", "deep"]),
+    choice("position", "position", "which side the panel sits on", |s| &mut s.position, &["left", "center", "right"]),
+    choice("size", "size", "size of the panel", |s| &mut s.size, &["small", "medium", "large"]),
+    toggle("transparent", "transparent", "see the game through the panel", |s| &mut s.transparent),
+    toggle("logo", "quadra logo", "show the quadra logo on the panel", |s| &mut s.logo),
 ];
 
 impl OverlaySettings {
-    pub(super) const ROWS: usize = OPTIONS.len();
-
-    pub(super) fn rows(self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        OPTIONS.iter().map(move |&(_, label, field)| (label, field.value(self)))
+    pub(super) fn options() -> &'static [Setting<Self>] {
+        OPTIONS
     }
 
-    pub(super) fn change(&mut self, row: usize, backwards: bool) {
-        OPTIONS[row].2.change(self, backwards);
-    }
-
-    pub(super) fn load(value: &Value) -> Self {
+    pub(super) fn load(stored: &Value) -> Self {
         let mut settings = Self::default();
-        for &(key, _, field) in OPTIONS {
-            match field {
-                Field::Toggle(field) => {
-                    if let Some(enabled) = value[key].as_bool() {
-                        *field(&mut settings) = enabled;
-                    }
-                }
-                Field::Choice(field, choices) => {
-                    if let Some(index) = choices.iter().position(|&choice| Some(choice) == value[key].as_str()) {
-                        *field(&mut settings) = index;
-                    }
-                }
-            }
+        for option in OPTIONS {
+            option.load(&mut settings, stored);
         }
         settings
     }
 
     pub(super) fn save(self) -> Value {
-        OPTIONS
-            .iter()
-            .map(|&(key, _, field)| {
-                let value = field.value(self);
-                (
-                    key.to_owned(),
-                    match field {
-                        Field::Toggle(_) => Value::Bool(value == "on"),
-                        Field::Choice(..) => Value::from(value),
-                    },
-                )
-            })
-            .collect()
+        let mut stored = Map::new();
+        for option in OPTIONS {
+            option.save(self, &mut stored);
+        }
+        Value::Object(stored)
     }
 
     pub fn history_seconds(self) -> u64 {
@@ -198,8 +131,8 @@ mod tests {
         assert_eq!(loaded.scale(), 1.0);
         assert_eq!(loaded.history_seconds(), 30);
         let mut changed = loaded;
-        for row in 0..OverlaySettings::ROWS {
-            changed.change(row, false);
+        for option in OPTIONS {
+            option.change(&mut changed, false);
         }
         assert!(changed == OverlaySettings::load(&changed.save()));
     }

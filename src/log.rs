@@ -11,7 +11,7 @@ pub fn log_dir() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
-    state.join("quadrahq-vr/logs")
+    state.join("tetra/logs")
 }
 
 fn file() -> Option<&'static Mutex<File>> {

@@ -1,22 +1,23 @@
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
+use crate::loader::LoadedLibrary;
 use crate::log;
 
+mod discovery;
 pub mod menu;
 
-const DEBUG_VR_FLAG_NAME: &str = "DebugEnableVREmulator";
+use discovery::Image;
+
 const STATE_SIZE: usize = 0x138;
 const STATE_OFFSET_IN_DEVICE: usize = 0x14;
 const POSE_RECORD_VALID: usize = 0x00;
 const POSE_RECORD_POSITION: usize = 0x04;
 const POSE_RECORD_ORIENTATION: usize = 0x10;
 const HEAD_RECORD: usize = 0x00;
-const STATE_GETTER_SLOT: usize = 0x28;
-const EYE_INITIALIZER_SLOT: usize = 0xe8;
 const EYE_FRAMEBUFFERS: usize = 0x150;
 const EYE_TEXTURES: usize = 0x170;
 const EYE_SLOT_STRIDE: usize = 0x10;
@@ -25,45 +26,10 @@ const EYE_HEIGHT: usize = 0x194;
 const GRAPHICS_DEVICE: usize = 0x198;
 const EMULATED_EYE_SIZE: (u32, u32) = (1024, 1024);
 
-struct Profile {
-    build_id: &'static str,
-    is_vr_app_build_descriptor: usize,
-    set_motor_descriptor: usize,
-    motor_intensity_reader: usize,
-    code_end: usize,
-    return_false_stub: usize,
-    version: &'static str,
-    device_vtable: usize,
-    state_getter: usize,
-    eye_initializer: usize,
-    flag_value: usize,
-    flag_descriptor: usize,
-    flag_name_slot_back: usize,
-    menu: menu::Profile,
+struct Hooks {
+    device: discovery::Device,
+    motor_intensity_reader: Option<usize>,
 }
-
-const PROFILES: &[Profile] = &[Profile {
-    build_id: "00ce2627eafafafe6257fdf5a544879fa2da7424",
-    is_vr_app_build_descriptor: 0x737a670,
-    set_motor_descriptor: 0x732a238,
-    motor_intensity_reader: 0x5ecfe14,
-    code_end: 0x6ac1770,
-    return_false_stub: 0x1b121f0,
-    version: "2.748.1527",
-    device_vtable: 0x6dac0f0,
-    state_getter: 0x51c48d2,
-    eye_initializer: 0x51c48f4,
-    flag_value: 0x7061fd8,
-    flag_descriptor: 0x6dac2a0,
-    flag_name_slot_back: 0x10,
-    menu: menu::Profile {
-        set_rendering_slot: 0x7216230,
-        set_rendering: 0x4804762,
-        rendered_surface: 0x1a0,
-        set_capture_slot: 0x721e680,
-        set_capture: 0x47d9a84,
-    },
-}];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pose {
@@ -71,7 +37,7 @@ pub struct Pose {
     pub orientation: [f32; 4],
 }
 
-static INSTALLED: OnceLock<(usize, &'static Profile)> = OnceLock::new();
+static INSTALLED: OnceLock<Hooks> = OnceLock::new();
 
 fn head_pose() -> Pose {
     Pose { position: [0.0, 1.7, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] }
@@ -102,7 +68,7 @@ fn eye_resources(device: *const u8) -> [usize; 4] {
 }
 
 fn initialize_eyes(device: *mut u8) {
-    let Some(&(base, profile)) = INSTALLED.get() else { return };
+    let Some(hooks) = INSTALLED.get() else { return };
     if eye_resources(device) != [0; 4] || PRESENTING_THREAD.load(Ordering::Relaxed) != thread_id() {
         return;
     }
@@ -119,7 +85,7 @@ fn initialize_eyes(device: *mut u8) {
         (device.add(EYE_WIDTH) as *mut u32).write_unaligned(width);
         (device.add(EYE_HEIGHT) as *mut u32).write_unaligned(height);
     }
-    let initializer: extern "C" fn(*mut u8, usize) = unsafe { std::mem::transmute(base + profile.eye_initializer) };
+    let initializer: extern "C" fn(*mut u8, usize) = unsafe { std::mem::transmute(hooks.device.eye_initializer) };
     crate::xr::begin_eye_creation();
     initializer(device, graphics);
     let images = crate::xr::end_eye_creation();
@@ -191,21 +157,6 @@ extern "C" fn tracked_state(out: *mut u8, device: *const u8) -> *mut u8 {
     out
 }
 
-fn build_id(library: &Path) -> Result<String> {
-    use object::Object;
-    let bytes = std::fs::read(library)?;
-    let file = object::File::parse(&*bytes)?;
-    let id = file.build_id()?.context("libroblox.so has no build ID")?;
-    Ok(id.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn c_string_at(address: usize) -> Option<&'static str> {
-    if address == 0 {
-        return None;
-    }
-    unsafe { std::ffi::CStr::from_ptr(address as *const std::ffi::c_char) }.to_str().ok()
-}
-
 fn write_protected(address: usize, value: usize) -> Result<()> {
     let page = address & !0xfff;
     let span = (address + 8 - page + 0xfff) & !0xfff;
@@ -219,34 +170,19 @@ fn write_protected(address: usize, value: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn install(library: &Path, base: usize) -> Result<()> {
-    let id = build_id(library)?;
-    let Some(profile) = PROFILES.iter().find(|p| p.build_id == id) else {
-        let supported: Vec<&str> = PROFILES.iter().map(|p| p.version).collect();
-        bail!("VR is not mapped for this Roblox build ({id}); supported: {}", supported.join(", "));
-    };
-    let name_pointer = unsafe { *((base + profile.flag_descriptor - profile.flag_name_slot_back) as *const usize) };
-    let flag_pointer = unsafe { *((base + profile.flag_descriptor) as *const usize) };
-    if c_string_at(name_pointer) != Some(DEBUG_VR_FLAG_NAME) || flag_pointer != base + profile.flag_value {
-        bail!("the VR emulator flag is not where Roblox {} keeps it", profile.version);
-    }
-    let slot = base + profile.device_vtable + STATE_GETTER_SLOT;
-    let current = unsafe { *(slot as *const usize) };
-    if current != base + profile.state_getter {
-        bail!("the VR device's state getter is not where Roblox {} keeps it", profile.version);
-    }
-    let initializer_slot = unsafe { *((base + profile.device_vtable + EYE_INITIALIZER_SLOT) as *const usize) };
-    if initializer_slot != base + profile.eye_initializer {
-        bail!("the VR device's eye initializer is not where Roblox {} keeps it", profile.version);
-    }
-    let _ = INSTALLED.set((base, profile));
+pub fn install(library: &LoadedLibrary) -> Result<()> {
+    let version = &crate::device::get().app_version;
+    let image = Image::of(library)?;
+    let device = image.device().with_context(|| format!("VR does not support Roblox {version} yet"))?;
+    let motor_intensity_reader = image.motor_intensity_reader().inspect_err(|error| log!("vr: no hand vibration ({error})")).ok();
+    let slot = device.state_getter_slot;
+    let _ = INSTALLED.set(Hooks { device, motor_intensity_reader });
     write_protected(slot, tracked_state as *const () as usize)?;
     enable_emulator_flag();
-    log!("vr: VR device hooked for Roblox {}", profile.version);
+    log!("vr: VR device hooked for Roblox {version}");
     Ok(())
 }
 
-const METHOD_SLOT_OFFSETS: [usize; 3] = [0x80, 0x88, 0xa8];
 const ACTIVITY_CLASS: &str = "com/roblox/client/ActivityNativeMain";
 
 pub const SPATIAL_UI_FLAGS: [&str; 4] = [
@@ -266,27 +202,26 @@ pub fn active() -> bool {
 
 pub fn activity() -> crate::jni::heap::Handle {
     static ACTIVITY: OnceLock<crate::jni::heap::Handle> = OnceLock::new();
-    *ACTIVITY.get_or_init(|| crate::jni::record(ACTIVITY_CLASS, &[]))
+    *ACTIVITY.get_or_init(|| crate::jni::keep_forever(crate::jni::record(ACTIVITY_CLASS, &[])))
 }
 
-pub fn mark_vr_app_build() {
-    let Some(&(base, profile)) = INSTALLED.get() else { return };
-    let stub = base + profile.return_false_stub;
-    let descriptor = base + profile.is_vr_app_build_descriptor;
-    route_hand_haptics();
-    let ours = is_vr_app_build as *const () as usize;
-    if METHOD_SLOT_OFFSETS.iter().any(|offset| unsafe { *((descriptor + offset) as *const usize) } == ours) {
+pub fn mark_vr_app_build(library: &LoadedLibrary) {
+    static MARKED: AtomicBool = AtomicBool::new(false);
+    let Some(hooks) = INSTALLED.get() else { return };
+    let Ok(image) = Image::of(library) else { return };
+    route_hand_haptics(&image, hooks);
+    if MARKED.load(Ordering::Relaxed) {
         return;
     }
-    for offset in METHOD_SLOT_OFFSETS {
-        let slot = (descriptor + offset) as *mut usize;
-        if unsafe { *slot } == stub {
-            unsafe { std::ptr::write_volatile(slot, ours) };
+    match image.script_method("IsVRAppBuild") {
+        Some(method) if image.returns_false(method.function) => {
+            unsafe { std::ptr::write_volatile(method.slot as *mut usize, is_vr_app_build as *const () as usize) };
+            MARKED.store(true, Ordering::Relaxed);
             log!("vr: VRService reports a VR app build");
-            return;
         }
+        Some(_) => log!("vr: VRService.IsVRAppBuild works differently in this Roblox version"),
+        None => log!("vr: VRService.IsVRAppBuild is not registered yet"),
     }
-    log!("vr: VRService.IsVRAppBuild is not registered yet");
 }
 
 const GAMEPAD1: i32 = 12;
@@ -326,22 +261,44 @@ extern "C" fn set_motor(service: usize, input_type: i32, motor: i32, values: *co
     crate::xr_controls::request_haptics((motor - LEFT_HAND_MOTOR) as usize, if intensity.is_finite() { intensity } else { 0.0 });
 }
 
-fn route_hand_haptics() {
-    let Some(&(base, profile)) = INSTALLED.get() else { return };
+fn route_hand_haptics(image: &Image, hooks: &Hooks) {
+    let Some(reader) = hooks.motor_intensity_reader else { return };
     if ORIGINAL_SET_MOTOR.load(Ordering::Acquire) != 0 {
         return;
     }
-    let descriptor = base + profile.set_motor_descriptor;
-    for offset in METHOD_SLOT_OFFSETS {
-        let slot = (descriptor + offset) as *mut usize;
-        let (function, adjust) = unsafe { (*slot, *slot.add(1)) };
-        if function > base && function < base + profile.code_end && function % 2 == 0 && adjust == 0 {
-            MOTOR_READER.store(base + profile.motor_intensity_reader, Ordering::Release);
-            ORIGINAL_SET_MOTOR.store(function, Ordering::Release);
-            unsafe { std::ptr::write_volatile(slot, set_motor as *const () as usize) };
-            log!("vr: HapticService hand motors go to the controllers");
-            return;
-        }
+    if let Some(method) = image.script_method("SetMotor") {
+        MOTOR_READER.store(reader, Ordering::Release);
+        ORIGINAL_SET_MOTOR.store(method.function, Ordering::Release);
+        unsafe { std::ptr::write_volatile(method.slot as *mut usize, set_motor as *const () as usize) };
+        log!("vr: HapticService hand motors go to the controllers");
+    }
+}
+
+const UNCAPPED_FRAME_RATE: &str = "9999";
+const ROBLOX_FRAME_RATE: &str = "-1";
+
+fn with_frame_rate_cap(text: &str, uncapped: bool) -> String {
+    const OPENING: &str = "<int name=\"FramerateCap\">";
+    let Some(start) = text.find(OPENING).map(|at| at + OPENING.len()) else {
+        let added = format!("{OPENING}{UNCAPPED_FRAME_RATE}</int>\n</Properties>");
+        return if uncapped { text.replacen("</Properties>", &added, 1) } else { text.to_owned() };
+    };
+    let Some(length) = text[start..].find('<') else { return text.to_owned() };
+    let current = &text[start..start + length];
+    let wanted = match (uncapped, current) {
+        (true, _) => UNCAPPED_FRAME_RATE,
+        (false, UNCAPPED_FRAME_RATE) => ROBLOX_FRAME_RATE,
+        (false, chosen_in_roblox) => chosen_in_roblox,
+    };
+    format!("{}{wanted}{}", &text[..start], &text[start + length..])
+}
+
+pub fn apply_frame_rate_cap(app_data: &Path, uncapped: bool) {
+    let file = app_data.join("GlobalBasicSettings_13.xml");
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let changed = with_frame_rate_cap(&text, uncapped);
+    if changed != text && std::fs::write(&file, changed).is_ok() {
+        log!("settings: Roblox's own frame rate cap is {}", if uncapped { "off" } else { "back to its default" });
     }
 }
 
@@ -366,6 +323,22 @@ pub fn enable_vr_in_user_settings(app_data: &Path) {
 }
 
 pub fn enable_emulator_flag() {
-    let Some(&(base, profile)) = INSTALLED.get() else { return };
-    unsafe { std::ptr::write_volatile((base + profile.flag_value) as *mut u8, 1) };
+    let Some(hooks) = INSTALLED.get() else { return };
+    unsafe { std::ptr::write_volatile(hooks.device.flag_value as *mut u8, 1) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_frame_rate_cap;
+
+    #[test]
+    fn uncapping_is_undone_later_without_touching_a_cap_chosen_in_roblox() {
+        let file = |cap: &str| format!("<Properties>\n<int name=\"FramerateCap\">{cap}</int>\n<bool name=\"A\">true</bool>\n</Properties>");
+        assert_eq!(with_frame_rate_cap(&file("60"), true), file("9999"));
+        assert_eq!(with_frame_rate_cap(&file("9999"), false), file("-1"));
+        assert_eq!(with_frame_rate_cap(&file("144"), false), file("144"));
+        let missing = "<Properties>\n</Properties>";
+        assert_eq!(with_frame_rate_cap(missing, false), missing);
+        assert_eq!(with_frame_rate_cap(missing, true), "<Properties>\n<int name=\"FramerateCap\">9999</int>\n</Properties>");
+    }
 }

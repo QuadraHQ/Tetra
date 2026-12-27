@@ -36,7 +36,7 @@ pub struct Overlay {
 
 struct Texture {
     chain: super::Swapchain,
-    staging: Staging,
+    staging: [Staging; super::FRAMES_IN_FLIGHT],
     bgra: bool,
     shown: vk::Extent2D,
     shown_opacity: u8,
@@ -81,6 +81,7 @@ impl Overlay {
         device: vk::Device,
         head: xr::Posef,
         info: FrameInfo,
+        frame_slot: usize,
     ) -> Result<Option<Upload>> {
         let now = Instant::now();
         if self
@@ -88,15 +89,14 @@ impl Overlay {
             .is_none_or(|previous| now.duration_since(previous) >= SAMPLE_PERIOD)
         {
             let elapsed = self.sample_time.replace(now).map(|previous| now.duration_since(previous));
-            if let Some(settings) = crate::launcher::overlay_settings() {
-                if settings.always_visible() != self.settings.always_visible()
-                    || settings.horizontal_offset() != self.settings.horizontal_offset()
-                    || settings.look_angle() != self.settings.look_angle()
-                {
-                    self.glance = Glance::default();
-                }
-                self.settings = settings;
+            let settings = crate::launcher::live().overlay();
+            if settings.always_visible() != self.settings.always_visible()
+                || settings.horizontal_offset() != self.settings.horizontal_offset()
+                || settings.look_angle() != self.settings.look_angle()
+            {
+                self.glance = Glance::default();
             }
+            self.settings = settings;
             self.metrics = self.telemetry.sample(now, elapsed, self.settings, info, &mut self.history);
             self.panel = None;
         }
@@ -142,12 +142,12 @@ impl Overlay {
             }
             &faded
         };
-        texture.staging.write(pixels);
+        texture.staging[frame_slot].write(pixels);
         let index = texture.chain.handle.acquire_image()?;
         texture.chain.handle.wait_image(xr::Duration::INFINITE)?;
         Ok(Some(Upload {
             image: texture.chain.images[index as usize],
-            buffer: texture.staging.buffer,
+            buffer: texture.staging[frame_slot].buffer,
             extent: panel.extent,
             opacity,
         }))
@@ -289,7 +289,7 @@ impl Texture {
         let images = handle.enumerate_images()?.into_iter().map(vk::Image::from_raw).collect();
         Ok(Self {
             chain: super::Swapchain { handle, images },
-            staging: Staging::for_device(device, BUFFER_BYTES)?,
+            staging: [Staging::for_device(device, BUFFER_BYTES)?, Staging::for_device(device, BUFFER_BYTES)?],
             bgra: matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM),
             shown: vk::Extent2D::default(),
             shown_opacity: 0,

@@ -1,13 +1,13 @@
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::{CHILD_ENV, JobKind, Settings};
+use super::{CHILD_ENV, JobKind, STOP_GRACE, Settings};
 
 pub struct Job {
     pub kind: JobKind,
@@ -19,29 +19,65 @@ pub struct Job {
     usage: crate::metrics::ProcessUsage,
     pub cpu: Option<f64>,
     pub ram: Option<u64>,
+    peak_ram: u64,
+    cpu_total: f64,
+    cpu_samples: u32,
+    stopping: Option<Instant>,
+}
+
+fn runtime_command(settings: &Settings, executable: &Path, limiter: Option<&Path>) -> Command {
+    let limit = settings.memory_limit_gib().zip(limiter);
+    let Some((gib, limiter)) = limit else { return Command::new(executable) };
+    let mut command = Command::new(limiter);
+    command
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--property=MemoryMax={gib}G"))
+        .arg("--property=MemorySwapMax=0")
+        .arg("--")
+        .arg(executable);
+    command
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|directory| directory.join(name)).find(|path| path.is_file())
 }
 
 impl Job {
     pub fn start(kind: JobKind, settings: &Settings, library: Option<&Path>) -> Result<Self> {
         if kind == JobKind::Roblox && library.is_none() {
-            bail!("no Roblox library to launch; open the launcher with quadrahq-vr tui <libroblox.so>");
+            bail!("no Roblox library to launch; open the launcher with tetra tui <libroblox.so>");
         }
         let (output, writer) = UnixStream::pair()?;
         output.set_nonblocking(true)?;
         let stderr = OwnedFd::from(writer.try_clone()?);
         let stdout = OwnedFd::from(writer);
-        let mut command = Command::new(std::env::current_exe()?);
+        let executable = std::env::current_exe()?;
+        let mut command = if kind == JobKind::Roblox {
+            let limiter = find_program("systemd-run");
+            if settings.memory_limit_gib().is_some() && limiter.is_none() {
+                bail!("the memory limit needs systemd-run; turn it off under performance to launch");
+            }
+            runtime_command(settings, &executable, limiter.as_deref())
+        } else {
+            Command::new(executable)
+        };
         command
             .arg(kind.command())
             .env(CHILD_ENV, "1")
-            .env("QUADRAHQ_VR_NO_SPLASH", "1")
+            .env("TETRA_NO_SPLASH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         if let Some(library) = library.filter(|_| kind == JobKind::Roblox) {
-            command.arg(library).args(["--fps", settings.fps()]);
-            if settings.flat {
-                command.arg("--flat");
+            command.arg(library).args(["--fps", settings.fps_argument()]);
+            if !settings.flat {
+                command.arg("--vr");
+            }
+            if settings.mangohud {
+                command.env("MANGOHUD", "1");
+            }
+            if !settings.update_check {
+                command.env("TETRA_NO_UPDATE", "1");
             }
         }
         let child = command.spawn().context("starting the launcher task")?;
@@ -57,6 +93,10 @@ impl Job {
             usage,
             cpu: None,
             ram: None,
+            peak_ram: 0,
+            cpu_total: 0.0,
+            cpu_samples: 0,
+            stopping: None,
         })
     }
 
@@ -64,13 +104,42 @@ impl Job {
         self.started.elapsed()
     }
 
+    pub fn stop(&mut self) {
+        if self.stopping.is_none() {
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            self.stopping = Some(Instant::now());
+        }
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        self.stopping.is_some()
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        if self.kind != JobKind::Roblox || self.cpu_samples == 0 {
+            return None;
+        }
+        let seconds = self.elapsed().as_secs();
+        let cpu = self.cpu_total / f64::from(self.cpu_samples);
+        let ram = self.peak_ram / 1024 / 1024;
+        Some(format!("session {}:{:02}, average cpu {cpu:.0}%, peak ram {ram} mib", seconds / 60, seconds % 60))
+    }
+
     pub fn sample(&mut self) {
         let now = Instant::now();
+        if self.stopping.is_some_and(|since| now.duration_since(since) > STOP_GRACE) {
+            let _ = self.child.kill();
+        }
         if now.duration_since(self.sampled) < Duration::from_millis(500) {
             return;
         }
         self.sampled = now;
         (self.cpu, self.ram) = self.usage.sample(now, true, true);
+        self.peak_ram = self.peak_ram.max(self.ram.unwrap_or(0));
+        if let Some(cpu) = self.cpu {
+            self.cpu_total += cpu;
+            self.cpu_samples += 1;
+        }
     }
 
     pub fn read(&mut self, mut line: impl FnMut(&str)) -> Result<Option<ExitStatus>> {
@@ -108,5 +177,24 @@ impl Drop for Job {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_memory_limit_wraps_the_runtime_and_no_limit_starts_it_directly() {
+        let executable = Path::new("/opt/tetra");
+        let limiter = Some(Path::new("/usr/bin/systemd-run"));
+        let mut settings = Settings::default();
+        assert_eq!(runtime_command(&settings, executable, limiter).get_program(), "/opt/tetra");
+        let limit = super::super::SECTIONS.iter().flat_map(|s| s.rows).find(|s| s.key == "memory_limit").unwrap();
+        limit.change(&mut settings, false);
+        let command = runtime_command(&settings, executable, limiter);
+        assert_eq!(command.get_program(), "/usr/bin/systemd-run");
+        assert!(command.get_args().any(|argument| argument == "--property=MemoryMax=4G"));
+        assert_eq!(command.get_args().last().unwrap(), "/opt/tetra");
     }
 }

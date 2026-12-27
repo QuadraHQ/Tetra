@@ -52,6 +52,7 @@ const INPUTS: &[Input] = &[
 ];
 
 const SNAPPING_SLOTS: [usize; 4] = [3, 4, 12, 13];
+const STICKS: [(usize, usize); 2] = [(1, 2), (10, 11)];
 const HANDS: [&str; 2] = ["left", "right"];
 const PROFILES: [&str; 4] = [
     "/interaction_profiles/oculus/touch_controller",
@@ -95,6 +96,18 @@ pub fn request_haptics(hand: usize, amplitude: f32) {
     if hand < 2 {
         HAPTIC_REQUEST[hand].store(amplitude.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+}
+
+fn outside_deadzone([x, y]: [f32; 2], deadzone: f32) -> [f32; 2] {
+    let distance = x.hypot(y);
+    if deadzone <= 0.0 {
+        return [x, y];
+    }
+    if distance <= deadzone {
+        return [0.0, 0.0];
+    }
+    let scale = (distance.min(1.0) - deadzone) / (1.0 - deadzone) / distance;
+    [x * scale, y * scale]
 }
 
 fn path(instance: &xr::Instance, text: &str) -> Result<xr::Path> {
@@ -148,9 +161,9 @@ impl Controls {
         Ok(Controls { set, actions, grips, aims, haptics, haptic_applied: [0.0; 2], haptic_renew_at: [0; 2], channels: [0.0; CHANNELS] })
     }
 
-    fn apply_haptics(&mut self, session: &xr::Session<xr::Vulkan>, time: xr::Time) {
+    fn apply_haptics(&mut self, session: &xr::Session<xr::Vulkan>, time: xr::Time, strength: f32) {
         for hand in 0..2 {
-            let amplitude = f32::from_bits(HAPTIC_REQUEST[hand].load(Ordering::Relaxed));
+            let amplitude = f32::from_bits(HAPTIC_REQUEST[hand].load(Ordering::Relaxed)) * strength;
             if amplitude <= 0.0 {
                 if self.haptic_applied[hand] > 0.0 {
                     let _ = self.haptics[hand].stop_feedback(session, xr::Path::NULL);
@@ -177,7 +190,8 @@ impl Controls {
             return snapshot;
         }
         snapshot.connected = true;
-        self.apply_haptics(session, time);
+        let settings = crate::launcher::live();
+        self.apply_haptics(session, time, settings.haptic_strength());
         for (input, action) in INPUTS.iter().zip(&self.actions) {
             let value = match action {
                 Action::Button(a) => a.state(session, xr::Path::NULL).ok().filter(|s| s.is_active).map(|s| if s.current_state { 1.0 } else { 0.0 }),
@@ -197,6 +211,9 @@ impl Controls {
             }
             self.channels[input.slot] = value;
         }
+        for (x, y) in STICKS {
+            [self.channels[x], self.channels[y]] = outside_deadzone([self.channels[x], self.channels[y]], settings.stick_deadzone());
+        }
         snapshot.channels = self.channels;
         for hand in 0..2 {
             let Ok(grip) = self.grips[hand].locate(world, time) else { continue };
@@ -204,7 +221,8 @@ impl Controls {
                 continue;
             }
             let mut orientation = grip.pose.orientation;
-            if let Ok(aim) = self.aims[hand].locate(world, time)
+            if !settings.hands_follow_grip()
+                && let Ok(aim) = self.aims[hand].locate(world, time)
                 && aim.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
             {
                 orientation = aim.pose.orientation;
@@ -215,5 +233,21 @@ impl Controls {
             });
         }
         snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outside_deadzone;
+
+    #[test]
+    fn the_deadzone_hides_drift_and_keeps_direction_and_full_range() {
+        assert_eq!(outside_deadzone([0.05, -0.05], 0.1), [0.0, 0.0]);
+        assert_eq!(outside_deadzone([0.05, -0.05], 0.0), [0.05, -0.05]);
+        assert_eq!(outside_deadzone([0.0, -1.0], 0.1), [0.0, -1.0]);
+        let [x, y] = outside_deadzone([0.3, 0.4], 0.1);
+        assert!((y / x - 4.0 / 3.0).abs() < 1e-5 && x.hypot(y) < 0.5 && x > 0.0);
+        let [x, _] = outside_deadzone([0.101, 0.0], 0.1);
+        assert!(x < 0.01);
     }
 }

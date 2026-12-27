@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use crate::log;
 use crate::splash::Splash;
 
-const APPLICATION_NAME: &str = "Quadra VR";
+const APPLICATION_NAME: &str = "Tetra";
 const RESULT_HOLD: std::time::Duration = std::time::Duration::from_millis(1200);
 
 const MIN_AVAILABLE_MIB: u64 = 1536;
@@ -22,7 +22,7 @@ fn window_system() -> Result<&'static str> {
     } else if std::env::var_os("DISPLAY").is_some() {
         Ok("X11")
     } else {
-        bail!("no Wayland or X11 session was found; start Quadra VR from your desktop")
+        bail!("no Wayland or X11 session was found; start Tetra from your desktop")
     }
 }
 
@@ -125,7 +125,7 @@ pub fn run(splash: &Splash, check_headset: bool) -> Result<()> {
         log!("checks: warning: {warning}");
     }
     if !check_headset {
-        log!("checks: headset check skipped (--flat)");
+        log!("checks: flat screen, no headset needed");
         report(splash, &warnings);
         return Ok(());
     }

@@ -1,8 +1,11 @@
+mod field;
 mod overlay;
 mod process;
+mod settings;
 mod view;
 
 pub use overlay::OverlaySettings;
+pub use settings::{Mirror, Settings, Vsync, flags_path, live};
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -19,22 +22,61 @@ use anyhow::{Context, Result, ensure};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::device;
+use settings::{PRESETS, SECTIONS};
 
-const CHILD_ENV: &str = "QUADRAHQ_VR_LAUNCHER_CHILD";
+const CHILD_ENV: &str = "TETRA_LAUNCHER_CHILD";
 const MAX_LOG_LINES: usize = 500;
-const FPS: &[&str] = &["display", "60", "72", "90", "120", "unlimited"];
-const ACTIONS: [&str; 5] = ["launch", "settings", "overlay", "clear data", "quit"];
+const FRAME_INTERVAL: Duration = Duration::from_millis(65);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Launch,
+    Presets,
+    Section(usize),
+    Overlay,
+    ClearData,
+    Quit,
+}
+
+const ACTIONS: [Action; 10] = [
+    Action::Launch,
+    Action::Presets,
+    Action::Section(0),
+    Action::Section(1),
+    Action::Section(2),
+    Action::Section(3),
+    Action::Overlay,
+    Action::Section(4),
+    Action::ClearData,
+    Action::Quit,
+];
+
+impl Action {
+    fn label(self, running: bool) -> &'static str {
+        match self {
+            Self::Launch if running => "stop",
+            Self::Launch => "launch",
+            Self::Presets => "presets",
+            Self::Section(index) => SECTIONS[index].title,
+            Self::Overlay => "overlay",
+            Self::ClearData => "clear data",
+            Self::Quit => "quit",
+        }
+    }
+}
 
 fn cycle(index: usize, count: usize, backwards: bool) -> usize {
     (index + if backwards { count - 1 } else { 1 }) % count
 }
 
-fn on_off(enabled: bool) -> &'static str {
-    if enabled { "on" } else { "off" }
+fn is_problem(line: &str) -> bool {
+    let line = line.to_lowercase();
+    ["error", "failed", "could not", "crash", "warning"].iter().any(|word| line.contains(word))
 }
 
-pub fn overlay_settings() -> Option<OverlaySettings> {
-    Settings::load().ok().map(|settings| settings.overlay)
+fn on_off(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,13 +106,6 @@ impl JobKind {
             Self::ClearData => "Local Roblox data cleared",
         }
     }
-
-    fn confirmation(self) -> &'static str {
-        match self {
-            Self::Roblox => "",
-            Self::ClearData => "Delete local Roblox settings, cache and app data? This cannot be undone.",
-        }
-    }
 }
 
 pub fn available() -> bool {
@@ -83,7 +118,7 @@ pub fn is_child() -> bool {
 
 pub fn report_status(status: &str) {
     if is_child() {
-        eprintln!("quadrahq-vr-ready {status}");
+        eprintln!("tetra-ready {status}");
     }
 }
 
@@ -95,7 +130,7 @@ pub fn lock_data(exclusive: bool) -> Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(".runtime.lock"))?;
+        .open(dir.join(crate::directories::RUNTIME_LOCK))?;
     let mode = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
@@ -105,7 +140,7 @@ pub fn lock_data(exclusive: bool) -> Result<File> {
         match error.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => anyhow::bail!("close Roblox and let any launcher maintenance finish before trying again"),
-            _ => return Err(error).context("locking Quadra VR data"),
+            _ => return Err(error).context("locking Tetra data"),
         }
     }
 }
@@ -123,84 +158,14 @@ pub fn clear_data() -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct Settings {
-    flat: bool,
-    fps_index: usize,
-    overlay: OverlaySettings,
-    menu_transparent: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            flat: false,
-            fps_index: 0,
-            overlay: OverlaySettings::default(),
-            menu_transparent: true,
-        }
-    }
-}
-
-impl Settings {
-    fn path() -> PathBuf {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-            .join("quadrahq-vr/launcher.json")
-    }
-
-    fn load() -> Result<Self> {
-        let path = Self::path();
-        let contents = match fs::read(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        let settings: serde_json::Value = serde_json::from_slice(&contents).with_context(|| format!("reading {}", path.display()))?;
-        let overlay = &settings["vr_overlay"];
-        Ok(Self {
-            flat: settings["flat"].as_bool().unwrap_or_default(),
-            fps_index: FPS
-                .iter()
-                .position(|&fps| Some(fps) == settings["fps"].as_str())
-                .unwrap_or_default(),
-            overlay: OverlaySettings::load(overlay),
-            menu_transparent: settings["menu_transparent"].as_bool().unwrap_or(true),
-        })
-    }
-
-    fn save(self) -> Result<()> {
-        let path = Self::path();
-        fs::create_dir_all(path.parent().context("missing launcher settings directory")?)?;
-        let temporary = path.with_extension(format!("{}.new", std::process::id()));
-        let value = serde_json::json!({
-            "flat": self.flat,
-            "fps": self.fps(),
-            "menu_transparent": self.menu_transparent,
-            "vr_overlay": self.overlay.save(),
-        });
-        let result = fs::write(&temporary, value.to_string()).and_then(|()| fs::rename(&temporary, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.with_context(|| format!("saving {}", path.display()))
-    }
-
-    fn mode(self) -> &'static str {
-        if self.flat { "flat" } else { "vr" }
-    }
-
-    fn fps(self) -> &'static str {
-        FPS[self.fps_index]
-    }
-}
-
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
-    Settings(usize),
+    Presets(usize),
+    Section(usize, usize),
     Overlay(usize),
-    Confirm(JobKind),
+    ConfirmClear,
+    ConfirmStop,
 }
 
 struct Launcher {
@@ -214,6 +179,7 @@ struct Launcher {
     ready: bool,
     progress: Option<u8>,
     logs: VecDeque<String>,
+    problems_only: bool,
     scroll: usize,
 }
 
@@ -234,6 +200,7 @@ impl Launcher {
             ready: false,
             progress: None,
             logs: VecDeque::new(),
+            problems_only: false,
             scroll: 0,
         }
     }
@@ -242,7 +209,7 @@ impl Launcher {
         if self.logs.len() == MAX_LOG_LINES {
             self.logs.pop_front();
         }
-        if self.scroll > 0 {
+        if self.scroll > 0 && (!self.problems_only || is_problem(line)) {
             self.scroll = (self.scroll + 1).min(MAX_LOG_LINES - 1);
         }
         self.logs.push_back(self.clean(line));
@@ -254,17 +221,17 @@ impl Launcher {
 
     fn receive(&mut self, line: &str) {
         if let Some(progress) = line
-            .strip_prefix("quadrahq-vr-progress ")
+            .strip_prefix("tetra-progress ")
             .and_then(|value| value.parse::<u8>().ok())
         {
             self.progress = Some(progress.min(100));
-        } else if let Some(status) = line.strip_prefix("quadrahq-vr-ready ") {
+        } else if let Some(status) = line.strip_prefix("tetra-ready ") {
             self.ready = true;
             self.progress = None;
             self.status = self.clean(status);
             self.add_log(status);
         } else {
-            if let Some(status) = line.strip_prefix("quadrahq-vr: ") {
+            if let Some(status) = line.strip_prefix("tetra: ") {
                 self.status = self.clean(status);
             }
             self.add_log(line);
@@ -301,7 +268,13 @@ impl Launcher {
             Ok(None) => self.job = Some(job),
             Ok(Some(exit)) => {
                 self.progress = None;
-                if exit.success() {
+                if let Some(summary) = job.summary() {
+                    self.add_log(&summary);
+                }
+                if job.stop_requested() {
+                    self.status = "Roblox stopped".into();
+                    self.add_log("Roblox stopped");
+                } else if exit.success() {
                     self.status = job.kind.completion().into();
                     self.add_log(job.kind.completion());
                 } else {
@@ -312,63 +285,125 @@ impl Launcher {
         }
     }
 
+    fn running_roblox(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.kind == JobKind::Roblox)
+    }
+
+    fn unavailable(&self, action: Action) -> bool {
+        match action {
+            Action::Launch => self.job.is_some() && !self.running_roblox(),
+            Action::ClearData | Action::Quit => self.job.is_some(),
+            _ => false,
+        }
+    }
+
+    fn visible_logs(&self) -> impl DoubleEndedIterator<Item = &String> {
+        self.logs.iter().filter(|line| !self.problems_only || is_problem(line))
+    }
+
+    fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = match Settings::load() {
+            Ok(settings) => settings,
+            Err(error) => return self.failure(format!("{error:#}")),
+        };
+        change(&mut settings);
+        match settings.save() {
+            Ok(()) => self.settings = settings,
+            Err(error) => self.failure(format!("{error:#}")),
+        }
+    }
+
+    fn open(&mut self, action: Action) -> bool {
+        if self.unavailable(action) {
+            return action == Action::Quit && self.can_quit();
+        }
+        match action {
+            Action::Launch if self.running_roblox() => self.page = Page::ConfirmStop,
+            Action::Launch => self.start(JobKind::Roblox),
+            Action::Presets => self.page = Page::Presets(0),
+            Action::Section(index) => self.page = Page::Section(index, 0),
+            Action::Overlay => self.page = Page::Overlay(0),
+            Action::ClearData => self.page = Page::ConfirmClear,
+            Action::Quit => return true,
+        }
+        false
+    }
+
+    fn confirm(&mut self, code: KeyCode) {
+        let confirmed = match code {
+            KeyCode::Char('y' | 'Y') => true,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => false,
+            _ => return,
+        };
+        let page = std::mem::replace(&mut self.page, Page::Home);
+        if !confirmed {
+            return;
+        }
+        if page == Page::ConfirmClear {
+            self.start(JobKind::ClearData);
+        } else if let Some(job) = self.job.as_mut().filter(|job| job.kind == JobKind::Roblox) {
+            job.stop();
+            self.status = "Stopping Roblox".into();
+        }
+    }
+
+    fn list_key(&mut self, code: KeyCode) {
+        let page = self.page;
+        let (Page::Presets(row) | Page::Section(_, row) | Page::Overlay(row)) = page else { return };
+        let count = match page {
+            Page::Presets(_) => PRESETS.len(),
+            Page::Section(section, _) => SECTIONS[section].rows.len(),
+            _ => OverlaySettings::options().len(),
+        };
+        let row = match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.page = Page::Home;
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') => cycle(row, count, false),
+            KeyCode::Up | KeyCode::Char('k') => cycle(row, count, true),
+            KeyCode::Home => 0,
+            KeyCode::End => count - 1,
+            _ => row,
+        };
+        self.page = match page {
+            Page::Presets(_) => Page::Presets(row),
+            Page::Section(section, _) => Page::Section(section, row),
+            _ => Page::Overlay(row),
+        };
+        let reset = code == KeyCode::Char('r');
+        let backwards = code == KeyCode::Left;
+        let change = matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' '));
+        match page {
+            Page::Presets(_) if code == KeyCode::Enter => self.change_settings(|settings| *settings = PRESETS[row].applied_to(*settings)),
+            Page::Section(section, _) if reset => self.change_settings(|settings| SECTIONS[section].rows[row].reset(settings)),
+            Page::Section(section, _) if change => self.change_settings(|settings| SECTIONS[section].rows[row].change(settings, backwards)),
+            Page::Overlay(_) if reset => self.change_settings(|settings| OverlaySettings::options()[row].reset(&mut settings.overlay)),
+            Page::Overlay(_) if change => {
+                self.change_settings(|settings| OverlaySettings::options()[row].change(&mut settings.overlay, backwards));
+            }
+            _ => {}
+        }
+    }
+
     fn key(&mut self, event: KeyEvent) -> bool {
         let code = event.code;
-        let overlay = matches!(self.page, Page::Overlay(_));
-        match &mut self.page {
-            Page::Confirm(kind) => match code {
-                KeyCode::Char('y' | 'Y') => {
-                    let kind = *kind;
-                    self.start(kind);
-                }
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => self.page = Page::Home,
-                _ => {}
-            },
-            Page::Settings(row) | Page::Overlay(row) => {
-                let count = if overlay { OverlaySettings::ROWS } else { 3 };
-                match code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.page = Page::Home,
-                    KeyCode::Down | KeyCode::Char('j') => *row = cycle(*row, count, false),
-                    KeyCode::Up | KeyCode::Char('k') => *row = cycle(*row, count, true),
-                    KeyCode::Home => *row = 0,
-                    KeyCode::End => *row = count - 1,
-                    KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
-                        let mut settings = self.settings;
-                        let backwards = code == KeyCode::Left;
-                        if overlay {
-                            settings.overlay.change(*row, backwards);
-                        } else {
-                            match *row {
-                                0 => settings.flat = !settings.flat,
-                                1 => settings.fps_index = cycle(settings.fps_index, FPS.len(), backwards),
-                                2 => settings.menu_transparent = !settings.menu_transparent,
-                                _ => unreachable!(),
-                            }
-                        }
-                        match settings.save() {
-                            Ok(()) => self.settings = settings,
-                            Err(error) => self.failure(format!("{error:#}")),
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        match self.page {
+            Page::ConfirmClear | Page::ConfirmStop => self.confirm(code),
+            Page::Presets(_) | Page::Section(..) | Page::Overlay(_) => self.list_key(code),
             Page::Home => match code {
                 KeyCode::Char('q') => return self.can_quit(),
                 KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => return self.can_quit(),
                 KeyCode::Up | KeyCode::Char('k') => self.selected = cycle(self.selected, ACTIONS.len(), true),
                 KeyCode::Down | KeyCode::Char('j') => self.selected = cycle(self.selected, ACTIONS.len(), false),
-                KeyCode::PageUp => self.scroll = (self.scroll + 5).min(self.logs.len().saturating_sub(1)),
+                KeyCode::PageUp => self.scroll = (self.scroll + 5).min(self.visible_logs().count().saturating_sub(1)),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
                 KeyCode::End => self.scroll = 0,
-                KeyCode::Enter => match self.selected {
-                    1 => self.page = Page::Settings(0),
-                    2 => self.page = Page::Overlay(0),
-                    4 => return self.can_quit(),
-                    0 if self.job.is_none() => self.start(JobKind::Roblox),
-                    3 if self.job.is_none() => self.page = Page::Confirm(JobKind::ClearData),
-                    _ => {}
-                },
+                KeyCode::Char('e') => {
+                    self.problems_only = !self.problems_only;
+                    self.scroll = 0;
+                }
+                KeyCode::Enter => return self.open(ACTIONS[self.selected]),
                 _ => {}
             },
         }
@@ -378,7 +413,7 @@ impl Launcher {
     fn can_quit(&mut self) -> bool {
         if let Some(job) = &self.job {
             let message = if job.kind == JobKind::Roblox {
-                "Close the Roblox window before quitting."
+                "Stop Roblox before quitting."
             } else {
                 "Wait for maintenance to finish before quitting."
             };
@@ -387,6 +422,12 @@ impl Launcher {
         }
         true
     }
+}
+
+fn wait_for_terminal(timeout: Duration) -> bool {
+    let mut terminal = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut terminal, 1, timeout.as_millis() as i32) };
+    terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
 pub fn run(library: Option<PathBuf>) -> Result<()> {
@@ -410,7 +451,10 @@ pub fn run(library: Option<PathBuf>) -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
         launcher.poll_job();
         terminal.draw(|frame| view::draw(frame, &launcher, start.elapsed(), color))?;
-        if event::poll(Duration::from_millis(65))?
+        if !wait_for_terminal(FRAME_INTERVAL) {
+            break;
+        }
+        if event::poll(Duration::ZERO)?
             && let Event::Key(key) = event::read()?
             && key.kind != KeyEventKind::Release
             && launcher.key(key)

@@ -10,10 +10,12 @@ use crate::log;
 
 mod overlay;
 
-const APPLICATION_NAME: &str = "Quadra VR";
+const APPLICATION_NAME: &str = "Tetra";
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 const PREFERRED_FORMATS: [vk::Format; 4] = [vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM];
 const COPY_TIMEOUT: u64 = 1_000_000_000;
+const FRAMES_IN_FLIGHT: usize = 2;
+const EYE_SIZE_STEP: u32 = 8;
 
 struct Runtime {
     instance: xr::Instance,
@@ -25,6 +27,14 @@ struct Headset {
     entry: xr::Entry,
     eye_size: (u32, u32),
     runtime: Mutex<Option<Runtime>>,
+}
+
+fn scaled_eye_size(recommended: (u32, u32), largest: (u32, u32), scale: f32) -> (u32, u32) {
+    let side = |recommended: u32, largest: u32| {
+        let scaled = (recommended as f32 * scale).round() as u32;
+        if scale == 1.0 { recommended } else { (scaled / EYE_SIZE_STEP * EYE_SIZE_STEP).clamp(EYE_SIZE_STEP, largest.max(EYE_SIZE_STEP)) }
+    };
+    (side(recommended.0, largest.0), side(recommended.1, largest.1))
 }
 
 fn open_runtime(entry: &xr::Entry) -> Result<Runtime> {
@@ -78,7 +88,9 @@ pub fn init() -> Result<()> {
     let runtime = open_runtime(&entry)?;
     let views = runtime.instance.enumerate_view_configuration_views(runtime.system, VIEW_TYPE)?;
     let view = views.first().context("the headset reports no views")?;
-    let eye_size = (view.recommended_image_rect_width, view.recommended_image_rect_height);
+    let recommended = (view.recommended_image_rect_width, view.recommended_image_rect_height);
+    let largest = (view.max_image_rect_width, view.max_image_rect_height);
+    let eye_size = scaled_eye_size(recommended, largest, crate::launcher::live().render_scale());
     let name = runtime.instance.properties().map(|p| p.runtime_name).unwrap_or_default();
     log!("xr: {name} ready, {}x{} per eye", eye_size.0, eye_size.1);
     let _ = HEADSET.set(Headset { entry, eye_size, runtime: Mutex::new(Some(runtime)) });
@@ -134,6 +146,18 @@ struct BegunFrame {
     should_render: bool,
 }
 
+#[derive(Clone, Copy)]
+struct EyeCopy {
+    commands: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+impl EyeCopy {
+    fn wait(&self, device: &ash::Device) -> Result<(), vk::Result> {
+        unsafe { device.wait_for_fences(&[self.fence], true, COPY_TIMEOUT) }
+    }
+}
+
 struct Session {
     controls: Option<crate::xr_controls::Controls>,
     vulkan_device: vk::Device,
@@ -144,8 +168,9 @@ struct Session {
     floor: Option<xr::Space>,
     head: xr::Space,
     device: ash::Device,
-    commands: vk::CommandBuffer,
-    fence: vk::Fence,
+    pool: vk::CommandPool,
+    copies: [EyeCopy; FRAMES_IN_FLIGHT],
+    next_copy: usize,
     swapchains: Option<[Swapchain; 2]>,
     overlay: Option<overlay::Overlay>,
     running: bool,
@@ -226,10 +251,13 @@ unsafe fn start_session(runtime: &Runtime, gipa: usize, instance: vk::Instance, 
     let pool = unsafe {
         loaded.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?
     };
-    let commands = unsafe {
-        loaded.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?[0]
-    };
-    let fence = unsafe { loaded.create_fence(&vk::FenceCreateInfo::default(), None)? };
+    let buffers = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(FRAMES_IN_FLIGHT as u32);
+    let buffers = unsafe { loaded.allocate_command_buffers(&buffers)? };
+    let finished = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+    let copies = [
+        EyeCopy { commands: buffers[0], fence: unsafe { loaded.create_fence(&finished, None)? } },
+        EyeCopy { commands: buffers[1], fence: unsafe { loaded.create_fence(&finished, None)? } },
+    ];
     log!("xr: headset session created ({})", if floor.is_some() { "with a floor" } else { "without a floor" });
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
         controls,
@@ -241,8 +269,9 @@ unsafe fn start_session(runtime: &Runtime, gipa: usize, instance: vk::Instance, 
         floor,
         head,
         device: loaded,
-        commands,
-        fence,
+        pool,
+        copies,
+        next_copy: 0,
         swapchains: None,
         overlay: runtime.instance.system_properties(runtime.system).ok()
             .filter(|properties| properties.graphics_properties.max_layer_count >= 2)
@@ -451,8 +480,9 @@ impl Session {
         Ok(())
     }
 
-    fn copy_eyes(&self, queue: vk::Queue, eyes: &[(vk::Image, vk::Extent3D, vk::ImageLayout); 2], targets: [vk::Image; 2], size: (u32, u32), upload: Option<overlay::Upload>) -> Result<()> {
+    fn copy_eyes(&mut self, slot: usize, queue: vk::Queue, eyes: &[(vk::Image, vk::Extent3D, vk::ImageLayout); 2], targets: [vk::Image; 2], size: (u32, u32), upload: Option<overlay::Upload>) -> Result<()> {
         let device = &self.device;
+        let EyeCopy { commands, fence } = self.copies[slot];
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let barrier = |image, from, to, src, dst| {
             vk::ImageMemoryBarrier::default()
@@ -466,17 +496,17 @@ impl Session {
                 .subresource_range(range)
         };
         unsafe {
-            device.reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty())?;
-            device.begin_command_buffer(self.commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             let mut before = [vk::ImageMemoryBarrier::default(); 4];
             let mut after = [vk::ImageMemoryBarrier::default(); 4];
             for (eye, (&(image, _, layout), target)) in eyes.iter().zip(targets).enumerate() {
                 before[eye * 2] = barrier(image, layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::TRANSFER_READ);
                 before[eye * 2 + 1] = barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
-                after[eye * 2] = barrier(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, layout, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::MEMORY_READ);
+                after[eye * 2] = barrier(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, layout, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
                 after[eye * 2 + 1] = barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_READ);
             }
-            device.cmd_pipeline_barrier(self.commands, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &before);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &before);
             let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
             for (eye, (image, extent, _)) in eyes.iter().enumerate() {
                 let region = vk::ImageBlit::default()
@@ -484,23 +514,27 @@ impl Session {
                     .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: extent.width as i32, y: extent.height as i32, z: 1 }])
                     .dst_subresource(layers)
                     .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: size.0 as i32, y: size.1 as i32, z: 1 }]);
-                device.cmd_blit_image(self.commands, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, targets[eye], vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR);
+                device.cmd_blit_image(commands, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, targets[eye], vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR);
             }
-            device.cmd_pipeline_barrier(self.commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &after);
+            device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &after);
             if let Some(upload) = upload {
-                upload.record(device, self.commands);
+                upload.record(device, commands);
             }
-            device.end_command_buffer(self.commands)?;
-            let buffers = [self.commands];
-            device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], self.fence)?;
-            if let Err(error) = device.wait_for_fences(&[self.fence], true, COPY_TIMEOUT) {
-                let _ = device.queue_wait_idle(queue);
-                let _ = device.reset_fences(&[self.fence]);
+            device.end_command_buffer(commands)?;
+            let buffers = [commands];
+            device.reset_fences(&[fence])?;
+            if let Err(error) = device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], fence) {
+                device.destroy_fence(fence, None);
+                self.copies[slot].fence = device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
                 return Err(error.into());
             }
-            device.reset_fences(&[self.fence])?;
         }
         Ok(())
+    }
+
+    fn drop_overlay(&mut self) {
+        let _ = unsafe { self.device.device_wait_idle() };
+        self.overlay = None;
     }
 
     fn end_frame(&mut self, queue: vk::Queue, eye_size: (u32, u32)) -> Result<()> {
@@ -519,6 +553,8 @@ impl Session {
             return Ok(());
         };
         self.ensure_swapchains(eye_size, eye_format)?;
+        let slot = self.next_copy;
+        self.copies[slot].wait(&self.device).context("the previous headset copy did not finish")?;
         let swapchains = self.swapchains.as_mut().expect("swapchains were just created");
         let mut targets = [vk::Image::null(); 2];
         for (target, swapchain) in targets.iter_mut().zip(swapchains) {
@@ -529,27 +565,28 @@ impl Session {
         let upload = match self.overlay.as_mut().map(|overlay| overlay.prepare(&self.session, self.vulkan_device, frame.head_pose, overlay::FrameInfo {
             display_period: frame.display_period,
             eye_size,
-        })) {
+        }, slot)) {
             Some(Ok(upload)) => upload,
             Some(Err(error)) => {
                 log!("xr: performance overlay disabled ({error:#})");
-                self.overlay = None;
+                self.drop_overlay();
                 None
             }
             None => None,
         };
-        let copied = self.copy_eyes(queue, &eyes, targets, eye_size, upload);
+        let copied = self.copy_eyes(slot, queue, &eyes, targets, eye_size, upload);
         if let (Some(overlay), Some(upload)) = (self.overlay.as_mut(), upload)
             && let Err(error) = overlay.finish_upload(upload, copied.is_ok())
         {
             log!("xr: performance overlay disabled ({error:#})");
-            self.overlay = None;
+            self.drop_overlay();
         }
         let swapchains = self.swapchains.as_mut().expect("swapchains exist");
         for swapchain in swapchains.iter_mut() {
             swapchain.handle.release_image()?;
         }
         copied?;
+        self.next_copy = (slot + 1) % FRAMES_IN_FLIGHT;
         let rect = xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: xr::Extent2Di { width: eye_size.0 as i32, height: eye_size.1 as i32 } };
         let projection_views: [_; 2] = std::array::from_fn(|eye| {
             xr::CompositionLayerProjectionView::new()
@@ -615,7 +652,10 @@ fn end_session() {
     let Some(mut session) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     unsafe {
         let _ = session.device.device_wait_idle();
-        session.device.destroy_fence(session.fence, None);
+        for copy in &session.copies {
+            session.device.destroy_fence(copy.fence, None);
+        }
+        session.device.destroy_command_pool(session.pool, None);
     }
     session.frame = None;
     session.swapchains = None;
@@ -652,5 +692,18 @@ pub fn on_present(device: vk::Device, queue: vk::Queue) {
     }
     if let Err(error) = session.begin_frame() {
         log!("xr: starting the headset frame failed ({error:#})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scaled_eye_size;
+
+    #[test]
+    fn render_scale_keeps_the_recommended_size_at_100_percent_and_respects_the_headset_limit() {
+        let recommended = (1501, 1683);
+        assert_eq!(scaled_eye_size(recommended, (4096, 4096), 1.0), recommended);
+        assert_eq!(scaled_eye_size(recommended, (4096, 4096), 0.5), (744, 840));
+        assert_eq!(scaled_eye_size(recommended, (1600, 1600), 1.5), (1600, 1600));
     }
 }

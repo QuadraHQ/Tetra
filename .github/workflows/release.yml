@@ -24,12 +24,14 @@ jobs:
       - name: Package the release
         run: |
           mkdir dist
-          cp target/release/quadrahq-vr dist/quadrahq-vr-x86_64-linux
           cd dist
-          sha256sum quadrahq-vr-x86_64-linux > quadrahq-vr-x86_64-linux.sha256
+          for name in tetra quadrahq-vr; do
+            cp ../target/release/tetra "$name-x86_64-linux"
+            sha256sum "$name-x86_64-linux" > "$name-x86_64-linux.sha256"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: quadrahq-vr-x86_64-linux
+          name: tetra-x86_64-linux
           path: dist/
 
   publish:
@@ -41,7 +43,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: quadrahq-vr-x86_64-linux
+          name: tetra-x86_64-linux
           path: dist
       - name: Publish the GitHub release
         env:

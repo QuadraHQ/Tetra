@@ -1,4 +1,7 @@
+mod file_map;
 mod packed;
+
+pub use file_map::FileMap;
 
 use std::ffi::{CStr, CString, c_void};
 use std::fs::File;
@@ -144,7 +147,7 @@ fn protection(flags: u32) -> i32 {
 
 pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<LoadedLibrary> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let data = std::fs::read(path)?;
+    let data = FileMap::new(&file).with_context(|| format!("mapping {}", path.display()))?;
     let header: ElfHeader = read_struct(&data, 0)?;
     if &header.ident[..4] != b"\x7fELF" || header.ident[4] != 2 || header.machine != 62 {
         bail!("{} is not an x86_64 ELF library", path.display());
@@ -376,6 +379,25 @@ fn read_exports(data: &[u8]) -> Result<Vec<(String, usize)>> {
 }
 
 impl LoadedLibrary {
+    fn segments(&self) -> impl Iterator<Item = &ProgramHeader> {
+        let headers = unsafe { std::slice::from_raw_parts(self.phdr as *const ProgramHeader, self.phnum as usize) };
+        headers.iter().filter(|header| header.kind == PT_LOAD)
+    }
+
+    pub fn executable_segment(&self) -> Option<&[u8]> {
+        let segment = self.segments().find(|header| header.flags & PF_X != 0)?;
+        Some(unsafe { std::slice::from_raw_parts((self.base + segment.vaddr as usize) as *const u8, segment.filesz as usize) })
+    }
+
+    pub fn data_segments(&self) -> Vec<&[usize]> {
+        let words = |header: &ProgramHeader| {
+            let start = (self.base + header.vaddr as usize).next_multiple_of(size_of::<usize>());
+            let end = self.base + (header.vaddr + header.memsz) as usize;
+            unsafe { std::slice::from_raw_parts(start as *const usize, (end - start) / size_of::<usize>()) }
+        };
+        self.segments().filter(|header| header.flags & PF_W != 0).map(words).collect()
+    }
+
     pub fn symbol(&self, name: &str) -> Option<usize> {
         self.exports.iter().find(|(n, _)| n == name).map(|(_, v)| self.base + v)
     }

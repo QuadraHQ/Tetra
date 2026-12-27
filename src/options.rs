@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 
 const UNLIMITED_TARGET_FPS: u32 = 1000;
 const LOWEST_TARGET_FPS: u32 = 15;
+const HIGHEST_SCHEDULER_FPS: u32 = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpsLimit {
@@ -33,6 +34,18 @@ impl FpsLimit {
         }
     }
 
+    pub fn needs_uncapped_roblox(self) -> bool {
+        match self {
+            FpsLimit::Display => false,
+            FpsLimit::Cap(fps) => fps > HIGHEST_SCHEDULER_FPS,
+            FpsLimit::Unlimited => true,
+        }
+    }
+
+    fn for_headset(self, headset: bool) -> FpsLimit {
+        if headset && self == FpsLimit::Display { FpsLimit::Unlimited } else { self }
+    }
+
     pub fn exceeds(self, display_rate: f32) -> bool {
         self.target(display_rate) > display_rate + 0.5
     }
@@ -46,8 +59,16 @@ pub fn set_vr(enabled: bool) {
     let _ = VR.set(enabled);
 }
 
+pub fn take_vr_choice(args: &mut Vec<String>, started_by_quadra_vr: bool) -> Result<bool> {
+    let mut take = |name: &str| args.iter().position(|arg| arg == name).map(|at| args.remove(at)).is_some();
+    match (take("--vr"), take("--flat")) {
+        (true, true) => bail!("choose either --vr or --flat"),
+        (vr, flat) => Ok(vr || (started_by_quadra_vr && !flat)),
+    }
+}
+
 pub fn vr() -> bool {
-    *VR.get().unwrap_or(&false) || std::env::var_os("QUADRAHQ_VR_EMULATE").is_some()
+    *VR.get().unwrap_or(&false) || std::env::var_os("TETRA_EMULATE").is_some()
 }
 static PLACE_JOINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -65,16 +86,31 @@ pub fn set_fps_limit(limit: FpsLimit) {
 }
 
 pub fn fps_limit() -> FpsLimit {
-    match FPS_LIMIT.get() {
-        Some(limit) => *limit,
-        None if crate::xr::active() => FpsLimit::Unlimited,
-        None => FpsLimit::Display,
-    }
+    FPS_LIMIT.get().copied().unwrap_or(FpsLimit::Display).for_headset(crate::xr::active())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_refresh_rate_never_limits_the_headset() {
+        assert_eq!(FpsLimit::Display.for_headset(true), FpsLimit::Unlimited);
+        assert_eq!(FpsLimit::Display.for_headset(false), FpsLimit::Display);
+        assert_eq!(FpsLimit::Cap(72).for_headset(true), FpsLimit::Cap(72));
+        assert!(FpsLimit::Cap(300).needs_uncapped_roblox() && !FpsLimit::Cap(240).needs_uncapped_roblox());
+    }
+
+    #[test]
+    fn flat_screen_is_the_default_and_an_old_launcher_keeps_its_meaning() {
+        let choose = |args: &[&str], old| take_vr_choice(&mut args.iter().map(|arg| arg.to_string()).collect(), old);
+        assert!(!choose(&["run", "lib"], false).unwrap());
+        assert!(!choose(&["run", "lib", "--flat"], false).unwrap());
+        assert!(choose(&["run", "--vr", "lib"], false).unwrap());
+        assert!(choose(&["run", "lib"], true).unwrap());
+        assert!(!choose(&["run", "lib", "--flat"], true).unwrap());
+        assert!(choose(&["run", "--vr", "--flat"], false).is_err());
+    }
 
     #[test]
     fn parses_fps_limits() {

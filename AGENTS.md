@@ -1,6 +1,6 @@
 Read [AI_USAGE_POLICY.md](AI_USAGE_POLICY.md) before making changes.
 
-This is Quadra's Android runtime: it loads Roblox's x86_64 Android client on Linux and plays it in VR through OpenXR.
+This is Tetra, Quadra's Android runtime: it loads Roblox's x86_64 Android client on Linux and plays it on the desktop, or in VR through OpenXR.
 
 There are some things to know before making changes:
 

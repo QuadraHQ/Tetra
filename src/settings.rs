@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::launcher::Settings;
 use crate::log;
 
 const CLIENT_SETTINGS_URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/GoogleAndroidApp";
@@ -12,7 +13,7 @@ fn cache_dir() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
-    cache.join("quadrahq-vr")
+    cache.join("tetra")
 }
 
 fn fetch() -> Result<String> {
@@ -38,12 +39,97 @@ fn target_fps_override() -> Option<u32> {
     }
 }
 
+const FLAG_PREFIXES: [&str; 7] = ["FFlag", "FInt", "FString", "FLog", "DFFlag", "DFInt", "DFString"];
+const USAGE_STATISTICS: [&str; 5] = [
+    "DFIntHttpInfluxHundredthsPercentage",
+    "DFIntClientNetworkInfluxHundredthsPercentage",
+    "DFIntHttpGAFailureReportPercent",
+    "DFIntHttpStatsErrorInfluxReportsPerMillion",
+    "DFIntHttp2StatsHundredthsPercent",
+];
+
+fn chosen_flags(settings: Settings) -> Vec<(&'static str, String)> {
+    let mut flags = Vec::new();
+    let mut set = |name, value: &dyn std::fmt::Display| flags.push((name, value.to_string()));
+    if settings.fps_counter {
+        set("FFlagDebugDisplayFPS", &"True");
+    }
+    if settings.background_saver {
+        set("DFFlagReduceCPUWhenBG", &"True");
+    }
+    if !settings.menu_blur {
+        set("FIntRobloxGuiBlurIntensity", &0);
+    }
+    if !settings.grass {
+        set("FIntFRMMinGrassDistance", &0);
+        set("FIntFRMMaxGrassDistance", &0);
+    }
+    if !settings.dynamic_resolution {
+        set("FFlagDebugDisableDRS", &"True");
+    }
+    if let Some(samples) = settings.antialiasing_samples() {
+        set("FIntDebugForceMSAASamples", &samples);
+    }
+    if settings.skipped_texture_levels() > 0 {
+        set("FIntDebugTextureManagerSkipMips", &settings.skipped_texture_levels());
+    }
+    if !settings.usage_stats {
+        set("DFFlagDisableFastLogTelemetry", &"True");
+        for name in USAGE_STATISTICS {
+            set(name, &0);
+        }
+    }
+    flags
+}
+
+fn parse_flags(text: &str) -> Result<Vec<(String, String)>> {
+    let parsed: serde_json::Value = serde_json::from_str(text)?;
+    let flags = parsed.as_object().context("expected an object of flag names and values")?;
+    flags
+        .iter()
+        .map(|(name, value)| {
+            let known = FLAG_PREFIXES.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix));
+            anyhow::ensure!(known, "{name} is not a Roblox flag name");
+            let value = match value {
+                serde_json::Value::Bool(true) => "True".to_owned(),
+                serde_json::Value::Bool(false) => "False".to_owned(),
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) if number.is_i64() => number.to_string(),
+                _ => anyhow::bail!("{name} needs true, false, a whole number or text"),
+            };
+            Ok((name.clone(), value))
+        })
+        .collect()
+}
+
+fn flags_file() -> Vec<(String, String)> {
+    let path = crate::launcher::flags_path();
+    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    match parse_flags(&text) {
+        Ok(flags) => {
+            log!("settings: {} flags from {}", flags.len(), path.display());
+            flags
+        }
+        Err(error) => {
+            log!("settings: warning: ignoring {} ({error:#})", path.display());
+            Vec::new()
+        }
+    }
+}
+
 pub fn local_overrides(vr_active: bool) -> String {
+    overrides(vr_active, crate::launcher::live(), if cfg!(test) { Vec::new() } else { flags_file() })
+}
+
+fn overrides(vr_active: bool, settings: Settings, custom: Vec<(String, String)>) -> String {
     let mut overrides = serde_json::Map::new();
     for (name, value) in RUNTIME_OVERRIDES {
         overrides.insert(name.to_string(), serde_json::Value::String(value.to_string()));
     }
-    if vr_active {
+    for (name, value) in chosen_flags(settings) {
+        overrides.insert(name.to_string(), serde_json::Value::String(value));
+    }
+    if vr_active && settings.floating_menu {
         for name in crate::vr_device::SPATIAL_UI_FLAGS {
             overrides.insert(name.to_string(), serde_json::Value::String("True".to_string()));
         }
@@ -51,10 +137,13 @@ pub fn local_overrides(vr_active: bool) -> String {
     if let Some(target) = target_fps_override() {
         overrides.insert("DFIntTaskSchedulerTargetFps".to_string(), serde_json::Value::String(target.to_string()));
     }
-    if std::env::var_os("QUADRAHQ_VR_ROBLOX_LOGS").is_some() {
+    if std::env::var_os("TETRA_ROBLOX_LOGS").is_some() {
         for channel in DEBUG_LOG_CHANNELS {
             overrides.insert(channel.to_string(), serde_json::Value::String(DEBUG_LOG_LEVEL.to_string()));
         }
+    }
+    for (name, value) in custom {
+        overrides.insert(name, serde_json::Value::String(value));
     }
     serde_json::Value::Object(overrides).to_string()
 }
@@ -77,6 +166,28 @@ pub fn client_settings() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_send_no_graphics_flags() {
+        assert!(chosen_flags(Settings::default()).is_empty());
+    }
+
+    #[test]
+    fn a_flag_file_wins_over_settings_and_mistakes_are_named() {
+        let mut settings = Settings::default();
+        settings.menu_blur = false;
+        settings.grass = false;
+        let custom = parse_flags(r#"{"FIntRobloxGuiBlurIntensity": 5, "FFlagExample": true, "FStringExample": "a"}"#).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&overrides(false, settings, custom)).unwrap();
+        assert_eq!(sent["FIntRobloxGuiBlurIntensity"], "5");
+        assert_eq!(sent["FIntFRMMaxGrassDistance"], "0");
+        assert_eq!(sent["FFlagExample"], "True");
+        for wrong in [r#"{"DFInt": 1}"#, r#"{"NotAFlag": 1}"#, r#"{"DFIntHalf": 0.5}"#, "[]", "{"] {
+            assert!(parse_flags(wrong).is_err(), "{wrong}");
+        }
+    }
+
     #[test]
     fn centered_spatial_menu_override_is_vr_only() {
         let flag = "FFlagSpatialUIEnableMovePanelToCenter8";

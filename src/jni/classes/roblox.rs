@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ pub fn device_static_params() -> Handle {
     static PARAMS: OnceLock<Handle> = OnceLock::new();
     *PARAMS.get_or_init(|| {
         let d = device::get();
-        record(
+        crate::jni::keep_forever(record(
             "com/roblox/engine/jni/model/DeviceStaticParams",
             &[
                 ("appBuildVariant", string(device::BUILD_VARIANT)),
@@ -26,7 +27,7 @@ pub fn device_static_params() -> Handle {
                 ("osVersion", string(device::SDK_LEVEL)),
                 ("socModel", string(device::SOC_MODEL)),
             ],
-        )
+        ))
     })
 }
 
@@ -199,7 +200,7 @@ fn data_model_notification(call: &Call) -> Value {
     Value::Void
 }
 
-static NOTIFICATIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static NOTIFICATIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static NOTIFIED: Condvar = Condvar::new();
 
 fn app_bridge_notification(call: &Call) -> Value {
@@ -215,7 +216,7 @@ fn app_bridge_notification(call: &Call) -> Value {
         return Value::Void;
     }
     crate::log!("roblox: app bridge notification {name} {payload}");
-    NOTIFICATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((name, payload));
+    NOTIFICATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(name);
     NOTIFIED.notify_all();
     Value::Void
 }
@@ -223,9 +224,9 @@ fn app_bridge_notification(call: &Call) -> Value {
 pub fn wait_for_notification(name: &str, timeout: Duration) -> bool {
     let notifications = NOTIFICATIONS.lock().unwrap_or_else(|e| e.into_inner());
     let (notifications, _) = NOTIFIED
-        .wait_timeout_while(notifications, timeout, |list| !list.iter().any(|(n, _)| n == name))
+        .wait_timeout_while(notifications, timeout, |seen| !seen.contains(name))
         .unwrap_or_else(|e| e.into_inner());
-    notifications.iter().any(|(n, _)| n == name)
+    notifications.contains(name)
 }
 
 fn get_device_static_params(_call: &Call) -> Value {

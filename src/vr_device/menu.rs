@@ -1,12 +1,16 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-pub(super) struct Profile {
-    pub set_rendering_slot: usize,
-    pub set_rendering: usize,
-    pub rendered_surface: usize,
-    pub set_capture_slot: usize,
-    pub set_capture: usize,
+use super::discovery::{Hook, Image};
+use crate::loader::LoadedLibrary;
+
+const RENDERED_SURFACE: usize = 0x1a0;
+
+struct Hooks {
+    set_rendering: Hook,
+    set_capture: Hook,
 }
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SettingsCapture {
@@ -57,24 +61,31 @@ pub fn take_dismissal() -> bool {
     CAPTURE.lock().unwrap_or_else(|error| error.into_inner()).take_dismissal()
 }
 
-pub fn install() {
-    let Some(&(base, profile)) = super::INSTALLED.get() else { return };
-    let profile = &profile.menu;
-    let rendering_slot = (base + profile.set_rendering_slot) as *mut usize;
-    let capture_slot = (base + profile.set_capture_slot) as *mut usize;
-    if unsafe { rendering_slot.read() != base + profile.set_rendering || capture_slot.read() != base + profile.set_capture } {
-        crate::log!("vr: Roblox's menu callbacks did not match");
+fn find_hooks(library: &LoadedLibrary) -> anyhow::Result<Hooks> {
+    let image = Image::of(library)?;
+    Ok(Hooks { set_rendering: image.set_rendering()?, set_capture: image.set_capture()? })
+}
+
+pub fn install(library: &LoadedLibrary) {
+    if !super::active() {
         return;
     }
-    unsafe {
-        rendering_slot.write(set_rendering as *const () as usize);
-        capture_slot.write(set_capture as *const () as usize);
+    match find_hooks(library) {
+        Ok(found) => {
+            let hooks = HOOKS.get_or_init(|| found);
+            unsafe {
+                (hooks.set_rendering.slot as *mut usize).write(set_rendering as *const () as usize);
+                (hooks.set_capture.slot as *mut usize).write(set_capture as *const () as usize);
+            }
+            crate::log!("vr: menu callbacks hooked");
+        }
+        Err(error) => crate::log!("vr: the menu will not follow the headset's settings panel ({error:#})"),
     }
 }
 
 extern "C" fn set_rendering(service: usize, enabled: bool, surface: *const usize, face: i32, distance: f32) {
-    let &(base, profile) = super::INSTALLED.get().expect("VR menu hooks are installed");
-    let previous = unsafe { ((service + profile.menu.rendered_surface) as *const usize).read() };
+    let hooks = HOOKS.get().expect("VR menu hooks are installed");
+    let previous = unsafe { ((service + RENDERED_SURFACE) as *const usize).read() };
     let next = unsafe { surface.read() };
     {
         let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
@@ -85,12 +96,12 @@ extern "C" fn set_rendering(service: usize, enabled: bool, surface: *const usize
         }
     }
     let original: extern "C" fn(usize, bool, *const usize, i32, f32) =
-        unsafe { std::mem::transmute(base + profile.menu.set_rendering) };
+        unsafe { std::mem::transmute(hooks.set_rendering.function) };
     original(service, enabled, surface, face, distance);
 }
 
 extern "C" fn set_capture(service: usize, open: bool, name: *const u8) {
-    let &(base, profile) = super::INSTALLED.get().expect("VR menu hooks are installed");
+    let hooks = HOOKS.get().expect("VR menu hooks are installed");
     let short_string_tag = unsafe { name.read() };
     let matches_name = |expected: &[u8]| {
         short_string_tag as usize == expected.len() * 2
@@ -104,7 +115,7 @@ extern "C" fn set_capture(service: usize, open: bool, name: *const u8) {
         dismiss = CAPTURE.lock().unwrap_or_else(|error| error.into_inner()).close_experience_menu();
     }
     let original: extern "C" fn(usize, bool, *const u8) =
-        unsafe { std::mem::transmute(base + profile.menu.set_capture) };
+        unsafe { std::mem::transmute(hooks.set_capture.function) };
     original(service, open, name);
     if dismiss {
         crate::window::dismiss_vr_settings_menu();

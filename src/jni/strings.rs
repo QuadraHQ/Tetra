@@ -35,6 +35,7 @@ unsafe extern "C" fn get_string_chars(_env: *mut Env, string: Handle, is_copy: *
     if !is_copy.is_null() {
         unsafe { *is_copy = 0 };
     }
+    with_heap(|h| h.hold(string));
     with_string(string, |s| s.utf16.as_ptr()).unwrap_or(std::ptr::null())
 }
 
@@ -42,10 +43,13 @@ unsafe extern "C" fn get_string_utf_chars(_env: *mut Env, string: Handle, is_cop
     if !is_copy.is_null() {
         unsafe { *is_copy = 0 };
     }
+    with_heap(|h| h.hold(string));
     with_string(string, |s| s.utf8.as_ptr()).unwrap_or(std::ptr::null())
 }
 
-unsafe extern "C" fn release_chars(_env: *mut Env, _string: Handle, _chars: *const u8) {}
+unsafe extern "C" fn release_chars(_env: *mut Env, string: Handle, _chars: *const u8) {
+    with_heap(|h| h.references.release(string));
+}
 
 unsafe extern "C" fn get_string_region(_env: *mut Env, string: Handle, start: i32, length: i32, buffer: *mut u16) {
     with_string(string, |s| {

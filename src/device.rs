@@ -13,9 +13,9 @@ pub struct Device {
     pub started: Instant,
 }
 
-pub const NAME: &str = "Quadra VR";
+pub const NAME: &str = "Tetra";
 pub const MANUFACTURER: &str = "QuadraHQ";
-pub const SKU: &str = "quadrahq_vr";
+pub const SKU: &str = "tetra";
 pub const OS_VERSION: &str = "14";
 pub const SDK_LEVEL: &str = "34";
 pub const SOC_MODEL: &str = "x86_64";
@@ -36,22 +36,19 @@ fn engine_version(text: &[u8]) -> Option<String> {
         let piece = std::str::from_utf8(piece).ok()?;
         let parts: Vec<&str> = piece.split('.').collect();
         let numeric = parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
-        (numeric && parts[2] == "0" && parts[0] != "0").then(|| format!("{}.{}.{}", parts[0], parts[1], parts[3]))
+        (numeric && parts[2] == "0" && parts[1].len() >= 3).then(|| format!("{}.{}.{}", parts[0], parts[1], parts[3]))
     })
 }
 
 fn library_version(library: &Path) -> Option<String> {
     use object::{Object, ObjectSection};
-    let bytes = std::fs::read(library).ok()?;
+    let bytes = crate::loader::FileMap::open(library).ok()?;
     let file = object::File::parse(&*bytes).ok()?;
     engine_version(file.section_by_name(".rodata")?.data().ok()?)
 }
 
 pub fn data_dir() -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    data.join("quadrahq-vr")
+    crate::directories::data_home().join(crate::directories::NAME)
 }
 
 pub const ANDROID_ID: &str = "71756164726168710";
@@ -101,7 +98,7 @@ pub fn user_agent() -> String {
 mod tests {
     #[test]
     fn finds_the_engine_version_among_strings() {
-        let text = b"Lua 5.1\x001.2.3\x002.748.0.1527\x00rbxasset://";
+        let text = b"Lua 5.1\x001.2.3\x00127.0.0.1\x002.748.0.1527\x00rbxasset://";
         assert_eq!(super::engine_version(text).as_deref(), Some("2.748.1527"));
         assert_eq!(super::engine_version(b"0.0.0.0\x00none"), None);
     }

@@ -9,7 +9,7 @@ use crate::{device, log};
 const SESSION_COOKIE: &str = ".ROBLOSECURITY";
 const ROBLOX_DOMAIN: &str = "roblox.com";
 const AUTHENTICATED_USER_URL: &str = "https://users.roblox.com/v1/users/authenticated";
-const COOKIES_FILE_OVERRIDE: &str = "QUADRAHQ_VR_COOKIES_FILE";
+const COOKIES_FILE_OVERRIDE: &str = "TETRA_COOKIES_FILE";
 
 pub struct Account {
     pub cookie_header: String,

@@ -40,7 +40,9 @@ macro_rules! field_family {
 
             pub unsafe extern "C" fn get(_env: *mut Env, target: Handle, field: Handle) -> $ty {
                 let to: fn(Value) -> $ty = $to;
-                to(read(target, field))
+                let value = read(target, field);
+                crate::jni::keep_local(value.as_handle());
+                to(value)
             }
             pub unsafe extern "C" fn set(_env: *mut Env, target: Handle, field: Handle, value: $ty) {
                 let from: fn($ty) -> Value = $from;

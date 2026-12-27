@@ -1628,29 +1628,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quadrahq-vr"
-version = "0.3.1"
-dependencies = [
- "ab_glyph",
- "anyhow",
- "ash",
- "libc",
- "libloading 0.8.9",
- "object",
- "openxr",
- "ratatui",
- "raw-window-handle",
- "sdl3",
- "serde_json",
- "sha2",
- "signal-hook",
- "smallvec",
- "softbuffer",
- "ureq",
- "winit",
-]
-
-[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2186,6 +2163,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tetra"
+version = "0.4.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "ash",
+ "libc",
+ "libloading 0.8.9",
+ "object",
+ "openxr",
+ "ratatui",
+ "raw-window-handle",
+ "sdl3",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "smallvec",
+ "softbuffer",
+ "ureq",
+ "winit",
 ]
 
 [[package]]

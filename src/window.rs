@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -9,8 +9,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::log;
 
@@ -67,6 +68,7 @@ const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 
 static SURFACE: OnceLock<Arc<NativeSurface>> = OnceLock::new();
 static QUEUE: Mutex<VecDeque<InputEvent>> = Mutex::new(VecDeque::new());
+static FOCUSED: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: OnceLock<i32> = OnceLock::new();
 
 pub fn surface() -> Option<Arc<NativeSurface>> {
@@ -77,8 +79,27 @@ pub fn wake_fd() -> i32 {
     *WAKE_FD.get_or_init(|| unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })
 }
 
+pub fn focused() -> bool {
+    FOCUSED.load(Ordering::Relaxed)
+}
+
+fn enqueue(queue: &mut VecDeque<InputEvent>, event: InputEvent) -> bool {
+    if let InputEvent::MouseMove { x, y, dx, dy } = event
+        && let Some(InputEvent::MouseMove { x: last_x, y: last_y, dx: total_x, dy: total_y }) = queue.back_mut()
+    {
+        (*last_x, *last_y) = (x, y);
+        *total_x += dx;
+        *total_y += dy;
+        return false;
+    }
+    queue.push_back(event);
+    queue.len() == 1
+}
+
 fn push(event: InputEvent) {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(event);
+    if !enqueue(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()), event) {
+        return;
+    }
     let one: u64 = 1;
     unsafe { libc::write(wake_fd(), (&one as *const u64).cast(), 8) };
 }
@@ -142,7 +163,9 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes().with_title("Quadra VR").with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let settings = crate::launcher::live();
+        let (width, height) = settings.window_size();
+        let attributes = Window::default_attributes().with_title("Tetra").with_visible(!hidden()).with_inner_size(LogicalSize::new(width, height)).with_fullscreen(settings.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
@@ -226,6 +249,7 @@ impl ApplicationHandler for App {
                 }
                 push(InputEvent::Resized { width: size.width, height: size.height });
             }
+            WindowEvent::Focused(focused) => FOCUSED.store(focused, Ordering::Relaxed),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(surface) = SURFACE.get() {
                     surface.scale_bits.store((scale_factor as f32).to_bits(), Ordering::Relaxed);
@@ -272,10 +296,41 @@ impl ApplicationHandler for App {
     }
 }
 
+fn hidden() -> bool {
+    std::env::var_os("TETRA_HIDDEN").is_some()
+}
+
+fn event_loop() -> Result<EventLoop<()>> {
+    let mut builder = EventLoop::builder();
+    if hidden() {
+        builder.with_x11();
+    }
+    builder.build().context("could not connect to Wayland or X11")
+}
+
 pub fn run(library: PathBuf, splash: crate::splash::Splash) -> Result<()> {
-    let event_loop = EventLoop::new().context("could not connect to Wayland or X11")?;
+    let event_loop = event_loop()?;
     crate::loading_screen::set_waker(event_loop.create_proxy());
     let mut app = App { library, splash: Some(splash), window: None, loading_screen: None, cursor: PhysicalPosition::new(0.0, 0.0), startup_error: None };
     event_loop.run_app(&mut app)?;
     app.startup_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_motion_is_merged_but_never_across_a_click() {
+        let mut queue = VecDeque::new();
+        let motion = |x| InputEvent::MouseMove { x, y: 1.0, dx: 2.0, dy: -1.0 };
+        let click = InputEvent::MouseButton { x: 5.0, y: 1.0, pressed: true, button: 0 };
+        assert!(enqueue(&mut queue, motion(3.0)));
+        assert!(!enqueue(&mut queue, motion(5.0)));
+        assert!(!enqueue(&mut queue, click));
+        assert!(!enqueue(&mut queue, motion(7.0)));
+        assert_eq!(queue.len(), 3);
+        assert!(matches!(queue[0], InputEvent::MouseMove { x: 5.0, dx: 4.0, dy: -2.0, .. }));
+        assert!(matches!(queue[2], InputEvent::MouseMove { x: 7.0, dx: 2.0, .. }));
+    }
 }

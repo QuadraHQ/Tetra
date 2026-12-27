@@ -9,7 +9,7 @@ const STORED_DOMAIN: &str = "roblox.com";
 const STORED_PATH: &str = "/";
 const SECURE: &str = "1";
 const NEW_COOKIE_LIFETIME: Duration = Duration::from_secs(400 * 24 * 60 * 60);
-const BACKUP_SUFFIX: &str = ".quadrahq-vr-backup";
+const BACKUP_SUFFIX: &str = ".tetra-backup";
 
 static PUSHED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
@@ -106,7 +106,7 @@ pub fn save(file: &Path, engine: &[(String, String)], change: Change) -> Result<
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let staging = file.with_extension("tsv.quadrahq-vr-new");
+    let staging = file.with_extension("tsv.tetra-new");
     std::fs::write(&staging, &merged).with_context(|| format!("could not write {}", staging.display()))?;
     std::fs::rename(&staging, file).with_context(|| format!("could not replace {}", file.display()))?;
     Ok(true)

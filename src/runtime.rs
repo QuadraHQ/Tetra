@@ -49,7 +49,8 @@ fn call_native_with_receiver(receiver: Handle, class_path: &str, method: &str, a
     type Native = extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
     let native: Native = unsafe { std::mem::transmute(address) };
     log!("runtime: calling {class}.{method}");
-    let result = native(slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+    let result = jni::releasing_locals(|| native(slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]));
+    jni::keep_local(result);
     if let Some(exception) = jni::pending_exception() {
         log!("runtime: {class}.{method} left a pending {exception}");
     }
@@ -60,19 +61,19 @@ fn load_roblox(library: &Path, splash: &Splash) -> Result<&'static LoadedLibrary
     log!("runtime: loading {}", library.display());
     let roblox = loader::load(library, &bionic::resolve)?;
     if crate::options::vr() {
-        if std::env::var_os("QUADRAHQ_VR_EMULATE").is_none()
+        if std::env::var_os("TETRA_EMULATE").is_none()
             && let Err(error) = crate::xr::init()
         {
             log!("xr: {error:#}; the headset will not show Roblox");
         }
-        match crate::vr_device::install(library, roblox.base) {
+        match crate::vr_device::install(&roblox) {
             Ok(()) => {}
             Err(error) => log!("vr: {error:#}; starting without VR"),
         }
     }
     let roblox = ROBLOX.get_or_init(|| roblox);
     log!("runtime: {} exports", roblox.exports().count());
-    if std::env::var_os("QUADRAHQ_VR_GDB").is_some() {
+    if std::env::var_os("TETRA_GDB").is_some() {
         unsafe { libc::raise(libc::SIGTRAP) };
     }
     splash.set_status("running Roblox's static constructors");
@@ -83,8 +84,9 @@ fn load_roblox(library: &Path, splash: &Splash) -> Result<&'static LoadedLibrary
             splash.set_status(&format!("running Roblox's static constructors ({done}/{total})"));
         }
     });
-    crate::vr_device::menu::install();
-    crate::vr_device::mark_vr_app_build();
+    crate::vr_device::menu::install(roblox);
+    crate::vr_device::mark_vr_app_build(roblox);
+    jni::java_env();
     let on_load = roblox.symbol("JNI_OnLoad").context("libroblox.so has no JNI_OnLoad")?;
     let on_load: extern "C" fn(*mut jni::Vm, *mut std::ffi::c_void) -> jni::Jint = unsafe { std::mem::transmute(on_load) };
     let version = on_load(jni::java_vm(), std::ptr::null_mut());
@@ -94,6 +96,7 @@ fn load_roblox(library: &Path, splash: &Splash) -> Result<&'static LoadedLibrary
 
 fn set_directories() -> Result<()> {
     let data = &device::get().data_dir;
+    crate::vr_device::apply_frame_rate_cap(&data.join("files/appData"), crate::options::fps_limit().needs_uncapped_roblox());
     if crate::vr_device::active() {
         crate::vr_device::enable_vr_in_user_settings(&data.join("files/appData"));
     }
@@ -134,7 +137,9 @@ fn start_engine(splash: &Splash) -> Result<()> {
     )? as i32;
     log!("runtime: nativeInitClientSettings returned {status}");
     crate::vr_device::enable_emulator_flag();
-    crate::vr_device::mark_vr_app_build();
+    if let Some(roblox) = ROBLOX.get() {
+        crate::vr_device::mark_vr_app_build(roblox);
+    }
     if status != 0 {
         bail!("Roblox rejected the client settings (status {status})");
     }
@@ -353,7 +358,7 @@ fn show_app(surface: Handle) -> Result<()> {
             ("isUnder13", Value::Boolean(user.is_under_13)),
             ("membershipType", Value::Int(user.membership_type)),
             ("platformParams", Value::Object(platform_params())),
-            ("selectedTheme", text("dark")),
+            ("selectedTheme", text(crate::launcher::live().theme())),
             ("surface", Value::Object(surface)),
             ("username", text(&user.username)),
             ("vrContext", Value::Object(if crate::vr_device::active() { crate::vr_device::activity() } else { 0 })),
@@ -388,7 +393,9 @@ fn subscribe_to_experience_launches() -> Result<()> {
 }
 
 fn start_game(surface: Handle, payload: &str) -> Result<()> {
-    crate::vr_device::mark_vr_app_build();
+    if let Some(roblox) = ROBLOX.get() {
+        crate::vr_device::mark_vr_app_build(roblox);
+    }
     let request = JoinRequest::parse(payload)?;
     let user = crate::account::session_user();
     let params = request.start_game_params(surface, platform_params(), device_params(), &user)?;
@@ -561,6 +568,10 @@ fn handle_input(input: &Input, surface: Handle, scene: &mut Scene, event: InputE
                 log!("runtime: Roblox ended the experience with error {code}");
             }
             call_native("NativeGLInterface", "nativeAppBridgeV2LeaveGame", &[])?;
+            if crate::launcher::live().close_on_leave {
+                log!("runtime: closing after leaving the experience");
+                return Ok(false);
+            }
             show_app(surface)?;
             *scene = Scene::App;
             crate::launcher::report_status("Roblox is running");
@@ -612,12 +623,12 @@ fn run_ui_loop(surface: Handle) -> Result<()> {
     let input = Input::new()?;
     let mut scene = Scene::App;
     loop {
-        let ident = unsafe { android::looper::poll_once(-1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let ident = jni::releasing_locals(|| unsafe { android::looper::poll_once(-1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) });
         if ident != WINDOW_EVENTS {
             continue;
         }
         for event in window::drain() {
-            if !handle_input(&input, surface, &mut scene, event)? {
+            if !jni::releasing_locals(|| handle_input(&input, surface, &mut scene, event))? {
                 log!("runtime: window closed");
                 unsafe { libc::_exit(0) };
             }
@@ -642,6 +653,7 @@ pub fn run(library: &Path, splash: Splash) -> Result<()> {
 fn boot(library: &Path, splash: &Splash) -> Result<Handle> {
     splash.set_status("loading libroblox.so");
     crash::install();
+    crate::gamemode::start();
     device::init(library);
     if !device::get().asset_folder.is_dir() {
         bail!("{} is missing; unpack the APK's assets/ folder next to libroblox.so", device::get().asset_folder.display());
@@ -652,7 +664,7 @@ fn boot(library: &Path, splash: &Splash) -> Result<Handle> {
     load_roblox(library, splash)?;
     start_engine(splash)?;
     create_data_model(splash)?;
-    let surface = android::window::new_surface_object();
+    let surface = jni::keep_forever(android::window::new_surface_object());
     pump_main_looper(std::time::Duration::from_millis(500));
     start_app(splash, surface)?;
     Ok(surface)

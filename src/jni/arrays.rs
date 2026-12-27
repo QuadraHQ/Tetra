@@ -22,11 +22,11 @@ unsafe extern "C" fn new_object_array(_env: *mut Env, length: i32, class: Handle
 }
 
 unsafe extern "C" fn get_object_array_element(_env: *mut Env, array: Handle, index: i32) -> Handle {
-    with_array(array, |a| match a {
+    let element = with_array(array, |a| match a {
         Array::Object(items) => items.get(index as usize).copied().unwrap_or(0),
         _ => 0,
-    })
-    .unwrap_or(0)
+    });
+    super::keep_local(element.unwrap_or(0))
 }
 
 unsafe extern "C" fn set_object_array_element(_env: *mut Env, array: Handle, index: i32, value: Handle) {
@@ -43,10 +43,16 @@ unsafe extern "C" fn get_elements(_env: *mut Env, array: Handle, is_copy: *mut u
     if !is_copy.is_null() {
         unsafe { *is_copy = 0 };
     }
+    with_heap(|h| h.hold(array));
     with_array(array, |a| a.data_pointer()).unwrap_or(std::ptr::null_mut())
 }
 
-unsafe extern "C" fn release_elements(_env: *mut Env, _array: Handle, _elements: *mut u8, _mode: i32) {}
+unsafe extern "C" fn release_elements(_env: *mut Env, array: Handle, _elements: *mut u8, mode: i32) {
+    const COPY_BACK_AND_KEEP: i32 = 1;
+    if mode != COPY_BACK_AND_KEEP {
+        with_heap(|h| h.references.release(array));
+    }
+}
 
 unsafe extern "C" fn get_region(_env: *mut Env, array: Handle, start: i32, length: i32, buffer: *mut u8) {
     with_array(array, |a| {

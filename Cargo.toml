@@ -1,6 +1,6 @@
 [package]
-name = "quadrahq-vr"
-version = "0.3.1"
+name = "tetra"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 

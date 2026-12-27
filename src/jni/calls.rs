@@ -68,7 +68,9 @@ pub fn dispatch(target: Handle, method: Handle, arguments: Arguments) -> Value {
         }
     };
     let this = if member.is_static { 0 } else { target };
-    classes::invoke(this, &member.class, &member.name, &member.signature, &args, member.is_static)
+    let result = super::releasing_locals(|| classes::invoke(this, &member.class, &member.name, &member.signature, &args, member.is_static));
+    super::keep_local(result.as_handle());
+    result
 }
 
 macro_rules! call_family {

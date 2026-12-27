@@ -11,12 +11,12 @@ use crate::log;
 use crate::splash::Splash;
 
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/QuadraHQ/QuadraVR-Android/releases/latest";
-const BINARY_ASSET: &str = "quadrahq-vr-x86_64-linux";
-const CHECKSUM_ASSET: &str = "quadrahq-vr-x86_64-linux.sha256";
+const BINARY_ASSET: &str = "tetra-x86_64-linux";
+const CHECKSUM_ASSET: &str = "tetra-x86_64-linux.sha256";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const SKIP_VARIABLE: &str = "QUADRAHQ_VR_NO_UPDATE";
-const UPDATED_VARIABLE: &str = "QUADRAHQ_VR_UPDATED";
+const SKIP_VARIABLE: &str = "TETRA_NO_UPDATE";
+const UPDATED_VARIABLE: &str = "TETRA_UPDATED";
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct Version(Vec<u64>);
@@ -48,7 +48,7 @@ pub struct Release {
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
-        .user_agent(format!("quadrahq-vr/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("tetra/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .new_agent()
 }
@@ -162,15 +162,15 @@ pub fn apply(release: &Release, progress: &dyn Fn(f32)) -> Result<()> {
 pub fn run_command(check_only: bool) -> Result<()> {
     let current = Version::current();
     let Some(release) = newer()? else {
-        println!("quadrahq-vr {current} is the latest version");
+        println!("tetra {current} is the latest version");
         return Ok(());
     };
-    println!("quadrahq-vr {} is available (you have {current})", release.version);
+    println!("tetra {} is available (you have {current})", release.version);
     if check_only {
         return Ok(());
     }
     apply(&release, &|_| {})?;
-    println!("updated to quadrahq-vr {}", release.version);
+    println!("updated to tetra {}", release.version);
     Ok(())
 }
 
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn reads_checksum_files() {
         let digest = "a".repeat(64);
-        assert_eq!(expected_digest(&format!("{digest}  quadrahq-vr-x86_64-linux\n")).unwrap(), digest);
+        assert_eq!(expected_digest(&format!("{digest}  tetra-x86_64-linux\n")).unwrap(), digest);
         assert!(expected_digest("not a digest").is_err());
     }
 }

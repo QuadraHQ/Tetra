@@ -11,12 +11,10 @@ pub const SECONDS_PER_TURN: f32 = 3.2;
 const FPS: u64 = 30;
 
 const WORDMARK_LETTERS: &[(char, [&str; 6])] = &[
-    ('q', ["       ", "  __ _ ", " / _` |", "| (_| |", " \\__, |", "    |_|"]),
-    ('u', ["       ", " _   _ ", "| | | |", "| |_| |", " \\__,_|", "       "]),
+    ('t', [" _   ", "| |_ ", "| __|", "| |_ ", " \\__|", "     "]),
+    ('e', ["      ", "  ___ ", " / _ \\", "|  __/", " \\___|", "      "]),
     ('a', ["       ", "  __ _ ", " / _` |", "| (_| |", " \\__,_|", "       "]),
-    ('d', ["     _ ", "  __| |", " / _` |", "| (_| |", " \\__,_|", "       "]),
     ('r', ["      ", " _ __ ", "| '__|", "| |   ", "|_|   ", "      "]),
-    ('h', [" _     ", "| |__  ", "| '_ \\ ", "| | | |", "|_| |_|", "       "]),
 ];
 
 fn wordmark(text: &str) -> Vec<String> {
@@ -161,7 +159,7 @@ pub fn cells(angle: f32, status: &str) -> Vec<Vec<(char, [u8; 3])>> {
         })
         .collect();
     rows.push(Vec::new());
-    rows.extend(wordmark("quadrahq").iter().map(|row| paint(row, WORDMARK_COLOR)));
+    rows.extend(wordmark("tetra").iter().map(|row| paint(row, WORDMARK_COLOR)));
     rows.push(Vec::new());
     rows.push(paint(status, STATUS_COLOR));
     rows
@@ -253,7 +251,7 @@ pub fn frame_with_error(angle: f32, status: &str, progress: Option<f32>, error: 
         lines.push(center(&s, LOGO_W));
     }
     lines.push(String::new());
-    for row in wordmark("quadrahq") {
+    for row in wordmark("tetra") {
         let visible = row.chars().count();
         let row = if color { format!("\x1b[1;38;2;255;255;255m{row}\x1b[0m") } else { row };
         lines.push(center(&row, visible));
@@ -315,18 +313,18 @@ impl Splash {
         let error = Arc::new(Mutex::new(None));
         let progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let animated = std::io::stderr().is_terminal() && std::env::var_os("QUADRAHQ_VR_NO_SPLASH").is_none();
+        let animated = std::io::stderr().is_terminal() && std::env::var_os("TETRA_NO_SPLASH").is_none();
         let thread = if animated {
             crate::log::ECHO.store(false, Ordering::Relaxed);
             let (status, error, progress, stop) = (status.clone(), error.clone(), progress.clone(), stop.clone());
             Some(std::thread::spawn(move || animate(&status, &error, &progress, &stop)))
         } else {
-            eprintln!("quadrahq-vr: {}", status.lock().unwrap());
+            eprintln!("tetra: {}", status.lock().unwrap());
             None
         };
         let launcher = crate::launcher::is_child();
         if launcher {
-            eprintln!("quadrahq-vr-progress 0");
+            eprintln!("tetra-progress 0");
         }
         Splash { status, error, progress, stop, thread, launcher }
     }
@@ -335,7 +333,7 @@ impl Splash {
         crate::loading_screen::set_status(text);
         *self.status.lock().unwrap() = text.to_string();
         if self.thread.is_none() {
-            eprintln!("quadrahq-vr: {text}");
+            eprintln!("tetra: {text}");
         }
     }
 
@@ -346,7 +344,7 @@ impl Splash {
         let next = previous.map_or(value, |shown| shown.max(value));
         *current = Some(next);
         if self.launcher && previous.map(percent) != Some(percent(next)) {
-            eprintln!("quadrahq-vr-progress {}", percent(next));
+            eprintln!("tetra-progress {}", percent(next));
         }
     }
 

@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle as _};
 
+use crate::launcher::{Mirror, Vsync};
 use crate::log;
 use crate::window;
 
@@ -57,6 +59,7 @@ struct HostChain {
     images: Vec<vk::Image>,
     extent: vk::Extent2D,
     window_size: Option<(u32, u32)>,
+    vsync: Vsync,
     needs_rebuild: bool,
 }
 
@@ -68,14 +71,24 @@ struct HostConfig {
     present_mode: vk::PresentModeKHR,
 }
 
-fn window_present_mode(context: &DeviceContext, surface: vk::SurfaceKHR, requested: vk::PresentModeKHR) -> vk::PresentModeKHR {
-    let display = window::surface().map_or(60.0, |s| s.refresh_rate());
-    if !crate::options::fps_limit().exceeds(display) {
-        return requested;
+fn preferred_present_modes(vsync: Vsync, headset: bool, unpaced: bool) -> Option<&'static [vk::PresentModeKHR]> {
+    match vsync {
+        Vsync::Off => Some(&[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]),
+        Vsync::Auto | Vsync::On if headset => Some(&[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]),
+        Vsync::Auto if unpaced => Some(&[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]),
+        Vsync::Auto => None,
+        Vsync::On => Some(&[vk::PresentModeKHR::FIFO]),
     }
+}
+
+fn window_present_mode(context: &DeviceContext, surface: vk::SurfaceKHR, requested: vk::PresentModeKHR, vsync: Vsync) -> vk::PresentModeKHR {
+    let display = window::surface().map_or(60.0, |s| s.refresh_rate());
+    let unpaced = crate::options::fps_limit().exceeds(display);
+    let Some(preferred) = preferred_present_modes(vsync, crate::xr::active(), unpaced) else { return requested };
     let supported = unsafe { context.surface_fn.get_physical_device_surface_present_modes(context.physical, surface) }.unwrap_or_default();
-    [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
-        .into_iter()
+    preferred
+        .iter()
+        .copied()
         .find(|mode| supported.contains(mode))
         .unwrap_or(requested)
 }
@@ -226,6 +239,7 @@ fn destroy_host_chain(host: HostChain) {
 
 fn build_host_chain(window_chain: &mut Option<HostChain>, proxy: &Proxy, window_size: Option<(u32, u32)>) -> Result<(), vk::Result> {
     let context = &proxy.context;
+    let vsync = crate::launcher::live().vsync();
     let (capabilities, extent) = host_extent(context, proxy.config.surface)?;
     if extent.width == 0 || extent.height == 0 {
         return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
@@ -249,7 +263,7 @@ fn build_host_chain(window_chain: &mut Option<HostChain>, proxy: &Proxy, window_
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(capabilities.current_transform)
         .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-        .present_mode(window_present_mode(context, proxy.config.surface, proxy.config.present_mode))
+        .present_mode(window_present_mode(context, proxy.config.surface, proxy.config.present_mode, vsync))
         .clipped(true)
         .old_swapchain(old.as_ref().map_or(vk::SwapchainKHR::null(), |host| host.swapchain));
     let created = unsafe { context.swapchain_fn.create_swapchain(&info, None) };
@@ -273,6 +287,7 @@ fn build_host_chain(window_chain: &mut Option<HostChain>, proxy: &Proxy, window_
         images,
         extent,
         window_size,
+        vsync,
         needs_rebuild: false,
     });
     Ok(())
@@ -555,9 +570,11 @@ fn record_copy(
 fn acquire_host_image(window_chain: &mut Option<HostChain>, proxy: &Proxy, semaphore: vk::Semaphore) -> Result<u32, vk::Result> {
     for _ in 0..2 {
         let window_size = window::surface().map(|surface| surface.size());
+        let vsync = crate::launcher::live().vsync();
         if window_chain.as_ref().is_none_or(|host| {
             host.needs_rebuild
                 || host.window_size != window_size
+                || host.vsync != vsync
                 || host.config != proxy.config
                 || !Arc::ptr_eq(&host.context, &proxy.context)
         }) {
@@ -577,6 +594,60 @@ fn acquire_host_image(window_chain: &mut Option<HostChain>, proxy: &Proxy, semap
     Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
 }
 
+fn finish_without_showing(context: &DeviceContext, queue: vk::Queue, waits: &[vk::Semaphore], in_flight: vk::Fence) -> vk::Result {
+    let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+    let drain = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages);
+    unsafe {
+        let _ = context.device.reset_fences(&[in_flight]);
+        let _ = context.device.queue_submit(queue, &[drain], in_flight);
+    }
+    vk::Result::SUCCESS
+}
+
+struct Pacer {
+    next: Mutex<Option<Instant>>,
+}
+
+impl Pacer {
+    const fn new() -> Self {
+        Self { next: Mutex::new(None) }
+    }
+
+    fn time_left(&self, now: Instant, rate: u32) -> Duration {
+        let period = Duration::from_secs(1) / rate;
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let left = next.map_or(Duration::ZERO, |next| next.saturating_duration_since(now)).min(period);
+        if left.is_zero() {
+            *next = Some(next.filter(|&next| now.saturating_duration_since(next) < period).unwrap_or(now) + period);
+        }
+        left
+    }
+}
+
+fn mirror_due(mirror: Mirror) -> bool {
+    static PACER: Pacer = Pacer::new();
+    match mirror {
+        Mirror::Off => false,
+        Mirror::Capped(rate) => PACER.time_left(Instant::now(), rate).is_zero(),
+        Mirror::Full => true,
+    }
+}
+
+fn rest_in_background() {
+    static PACER: Pacer = Pacer::new();
+    if window::focused() || crate::xr::active() {
+        return;
+    }
+    let Some(rate) = crate::launcher::live().background_fps() else { return };
+    loop {
+        let left = PACER.time_left(Instant::now(), rate);
+        if left.is_zero() || window::focused() {
+            return;
+        }
+        std::thread::sleep(left);
+    }
+}
+
 fn present_one(proxy: &mut Proxy, queue: vk::Queue, index: usize, waits: &[vk::Semaphore]) -> vk::Result {
     let context = proxy.context.clone();
     *context.last_queue.lock().unwrap_or_else(|e| e.into_inner()) = queue;
@@ -584,24 +655,22 @@ fn present_one(proxy: &mut Proxy, queue: vk::Queue, index: usize, waits: &[vk::S
         let i = &proxy.images[index];
         (i.image, i.host_acquired, i.copied, i.in_flight, i.commands)
     };
+    let mirrored = crate::xr::mirror_source(context.device.handle());
+    if mirrored.is_some() && !mirror_due(crate::launcher::live().mirror()) {
+        return finish_without_showing(&context, queue, waits, in_flight);
+    }
     let mut window_chain = WINDOW_CHAIN.lock().unwrap_or_else(|e| e.into_inner());
     let host_index = match acquire_host_image(&mut window_chain, proxy, host_acquired) {
         Ok(i) => i,
         Err(error) => {
             log!("present: could not acquire a window image: {error:?}");
-            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
-            let drain = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages);
-            unsafe {
-                let _ = context.device.reset_fences(&[in_flight]);
-                let _ = context.device.queue_submit(queue, &[drain], in_flight);
-            }
-            return vk::Result::SUCCESS;
+            return finish_without_showing(&context, queue, waits, in_flight);
         }
     };
     let host = window_chain.as_mut().expect("acquire_host_image built the host swapchain");
     let host_image = host.images[host_index as usize];
     let overlay = stage_input_bar(&context, &mut proxy.images[index], host.extent.width, proxy.config.format);
-    let source = crate::xr::mirror_source(context.device.handle()).unwrap_or((image, proxy.extent, vk::ImageLayout::PRESENT_SRC_KHR));
+    let source = mirrored.unwrap_or((image, proxy.extent, vk::ImageLayout::PRESENT_SRC_KHR));
     if let Err(error) = record_copy(&context, commands, source, host_image, host.extent, overlay) {
         return error;
     }
@@ -637,6 +706,7 @@ static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 pub unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::PresentInfoKHR<'_>) -> vk::Result {
     crate::vr_device::note_presenting_thread();
+    rest_in_background();
     let info = unsafe { &*info };
     let waits = if info.p_wait_semaphores.is_null() {
         &[][..]
@@ -700,6 +770,25 @@ mod tests {
             _ => return None,
         };
         Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(address) })
+    }
+
+    #[test]
+    fn vsync_choices_pick_their_present_modes() {
+        assert!(preferred_present_modes(Vsync::Auto, false, false).is_none());
+        assert!(preferred_present_modes(Vsync::Auto, false, true).unwrap()[0] == vk::PresentModeKHR::MAILBOX);
+        assert!(preferred_present_modes(Vsync::Off, false, false).unwrap()[0] == vk::PresentModeKHR::IMMEDIATE);
+        assert!(preferred_present_modes(Vsync::On, false, true).unwrap() == [vk::PresentModeKHR::FIFO]);
+        assert!(preferred_present_modes(Vsync::On, true, false).unwrap()[0] == vk::PresentModeKHR::MAILBOX);
+    }
+
+    #[test]
+    fn a_pacer_keeps_its_average_rate_when_frames_do_not_line_up() {
+        let pacer = Pacer::new();
+        let start = Instant::now();
+        let shown = (0..720).filter(|frame| pacer.time_left(start + Duration::from_secs(10) * *frame / 720, 30).is_zero()).count();
+        assert!((298..=301).contains(&shown), "{shown}");
+        assert!(pacer.time_left(start + Duration::from_secs(60), 30).is_zero());
+        assert!(!pacer.time_left(start + Duration::from_secs(60), 30).is_zero());
     }
 
     #[test]

@@ -7,6 +7,8 @@ mod checks;
 mod cookie_store;
 mod crash;
 mod device;
+mod directories;
+mod gamemode;
 mod inspect;
 mod jni;
 mod launcher;
@@ -34,18 +36,18 @@ use anyhow::{Context, Result, bail};
 use crate::splash::Splash;
 
 const USAGE: &str = "Usage:
-  quadrahq-vr tui [libroblox.so]   open the terminal launcher (also the default in a terminal)
-  quadrahq-vr run <libroblox.so>   start Roblox from an unpacked APK (assets/ beside the library)
-      --fps <n|display|unlimited>  frame rate limit (default: the display's refresh rate)
-      --flat                       start without a VR headset
+  tetra tui [libroblox.so]   open the terminal launcher (also the default in a terminal)
+  tetra run <libroblox.so>   start Roblox from an unpacked APK (assets/ beside the library)
+      --fps <n|display|unlimited>  frame rate limit (default: the monitor's or headset's rate)
+      --vr                         play in a VR headset instead of on the desktop
       --place <id>                 join this place once Roblox is ready
-  quadrahq-vr inspect <lib.so>      list a library's imports and JNI entry points
-  quadrahq-vr update [--check]      install the latest release (--check only reports it)
-  quadrahq-vr splash [seconds]      show the loading screen (default 10 s)
-  quadrahq-vr splash --error <text> preview the failure screen
-  quadrahq-vr splash --frames <n>   print n still frames of one turn, no color
-  quadrahq-vr --help               show this help
-  quadrahq-vr --version            show the runtime version";
+  tetra inspect <lib.so>      list a library's imports and JNI entry points
+  tetra update [--check]      install the latest release (--check only reports it)
+  tetra splash [seconds]      show the loading screen (default 10 s)
+  tetra splash --error <text> preview the failure screen
+  tetra splash --frames <n>   print n still frames of one turn, no color
+  tetra --help               show this help
+  tetra --version            show the runtime version";
 
 fn launch(library: &Path, check_headset: bool) -> Result<()> {
     let splash = Splash::start("starting Roblox Android");
@@ -70,8 +72,11 @@ fn launch(library: &Path, check_headset: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), None | Some("tui" | "run" | "launcher-clear-data")) {
+        directories::adopt_quadra_vr()?;
+    }
     match args.as_slice() {
-        [] if launcher::available() && std::env::var_os("QUADRAHQ_VR_NO_SPLASH").is_none() => return launcher::run(None),
+        [] if launcher::available() && std::env::var_os("TETRA_NO_SPLASH").is_none() => return launcher::run(None),
         [command] if command == "tui" => return launcher::run(None),
         [command, library] if command == "tui" => return launcher::run(Some(Path::new(library).to_path_buf())),
         [command] if command == "launcher-clear-data" => return launcher::clear_data(),
@@ -86,8 +91,8 @@ fn main() -> Result<()> {
         args.remove(at);
         options::set_fps_limit(options::FpsLimit::parse(&value)?);
     }
-    let flat = args.iter().position(|a| a == "--flat").map(|at| args.remove(at)).is_some();
-    options::set_vr(!flat);
+    let vr = options::take_vr_choice(&mut args, std::env::var_os("QUADRAHQ_VR_LAUNCHER_CHILD").is_some())?;
+    options::set_vr(vr);
     if let Some(at) = args.iter().position(|a| a == "--place") {
         let Some(value) = args.get(at + 1).cloned() else { bail!("--place needs a place id\n{USAGE}") };
         let place: i64 = value.parse().ok().filter(|id| *id > 0).with_context(|| format!("{value} is not a place id"))?;
@@ -96,14 +101,14 @@ fn main() -> Result<()> {
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["run", path] => launch(Path::new(path), !flat),
+        ["run", path] => launch(Path::new(path), vr),
         ["inspect", path] => inspect::run(Path::new(path)),
         ["-h" | "--help" | "help"] => {
             println!("{USAGE}");
             Ok(())
         }
         ["-V" | "--version"] => {
-            println!("quadrahq-vr {}", env!("CARGO_PKG_VERSION"));
+            println!("tetra {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         ["update"] => update::run_command(false),

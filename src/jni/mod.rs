@@ -4,14 +4,17 @@ pub mod classes;
 mod fields;
 pub mod heap;
 mod names;
+mod references;
 mod signature;
 mod strings;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{CStr, VaList, c_char, c_void};
 use std::sync::{Mutex, OnceLock};
 
 use heap::{Body, Handle, Member, Value, with_heap};
+use references::current_thread;
 
 use crate::{log, stubs};
 
@@ -19,12 +22,14 @@ pub type Jint = i32;
 
 const JNI_VERSION_1_6: Jint = 0x0001_0006;
 const JNI_OK: Jint = 0;
+const JNI_ERR: Jint = -1;
+const JNI_EDETACHED: Jint = -2;
 const INVOKE_SLOTS: usize = 8;
 const LOCAL_REFERENCE: Jint = 1;
 
 pub fn tracing() -> bool {
     static TRACING: OnceLock<bool> = OnceLock::new();
-    *TRACING.get_or_init(|| std::env::var_os("QUADRAHQ_VR_TRACE_JNI").is_some())
+    *TRACING.get_or_init(|| std::env::var_os("TETRA_TRACE_JNI").is_some())
 }
 
 fn text(ptr: *const c_char) -> String {
@@ -82,7 +87,7 @@ unsafe extern "C" fn throw_new(_env: *mut Env, class: Handle, message: *const c_
 }
 
 unsafe extern "C" fn exception_occurred(_env: *mut Env) -> Handle {
-    with_heap(|h| h.pending_exception.unwrap_or(0))
+    with_heap(|h| h.local(h.pending_exception.unwrap_or(0)))
 }
 
 unsafe extern "C" fn exception_describe(_env: *mut Env) {
@@ -108,11 +113,55 @@ unsafe extern "C" fn returns_ok(_env: *mut Env) -> Jint {
     JNI_OK
 }
 
-unsafe extern "C" fn same_reference(_env: *mut Env, reference: Handle) -> Handle {
-    reference
+unsafe extern "C" fn new_local_reference(_env: *mut Env, reference: Handle) -> Handle {
+    with_heap(|h| h.local(reference))
 }
 
-unsafe extern "C" fn ignore_reference(_env: *mut Env, _reference: Handle) {}
+unsafe extern "C" fn delete_local_reference(_env: *mut Env, reference: Handle) {
+    with_heap(|h| h.references.delete_local(current_thread(), reference));
+}
+
+unsafe extern "C" fn hold_reference(_env: *mut Env, reference: Handle) -> Handle {
+    with_heap(|h| h.hold(reference))
+}
+
+unsafe extern "C" fn release_reference(_env: *mut Env, reference: Handle) {
+    with_heap(|h| h.references.release(reference));
+}
+
+unsafe extern "C" fn push_local_frame(_env: *mut Env, _capacity: Jint) -> Jint {
+    with_heap(|h| h.references.push_frame(current_thread()));
+    JNI_OK
+}
+
+unsafe extern "C" fn pop_local_frame(_env: *mut Env, result: Handle) -> Handle {
+    with_heap(|h| {
+        h.references.pop_frame(current_thread());
+        h.local(result)
+    })
+}
+
+struct LocalFrame;
+
+impl Drop for LocalFrame {
+    fn drop(&mut self) {
+        with_heap(|h| h.references.pop_frame(current_thread()));
+    }
+}
+
+pub fn releasing_locals<T>(work: impl FnOnce() -> T) -> T {
+    with_heap(|h| h.references.push_frame(current_thread()));
+    let _frame = LocalFrame;
+    work()
+}
+
+pub fn keep_local(handle: Handle) -> Handle {
+    with_heap(|h| h.local(handle))
+}
+
+pub fn keep_forever(handle: Handle) -> Handle {
+    with_heap(|h| h.hold(handle))
+}
 
 unsafe extern "C" fn is_same_object(_env: *mut Env, a: Handle, b: Handle) -> u8 {
     (a == b) as u8
@@ -251,13 +300,13 @@ fn env_table() -> Vec<usize> {
         ("ExceptionClear", exception_clear as *const ()),
         ("ExceptionCheck", exception_check as *const ()),
         ("FatalError", fatal_error as *const ()),
-        ("PushLocalFrame", returns_ok as *const ()),
-        ("PopLocalFrame", same_reference as *const ()),
-        ("NewGlobalRef", same_reference as *const ()),
-        ("DeleteGlobalRef", ignore_reference as *const ()),
-        ("DeleteLocalRef", ignore_reference as *const ()),
+        ("PushLocalFrame", push_local_frame as *const ()),
+        ("PopLocalFrame", pop_local_frame as *const ()),
+        ("NewGlobalRef", hold_reference as *const ()),
+        ("DeleteGlobalRef", release_reference as *const ()),
+        ("DeleteLocalRef", delete_local_reference as *const ()),
         ("IsSameObject", is_same_object as *const ()),
-        ("NewLocalRef", same_reference as *const ()),
+        ("NewLocalRef", new_local_reference as *const ()),
         ("EnsureLocalCapacity", returns_ok as *const ()),
         ("AllocObject", alloc_object as *const ()),
         ("NewObject", new_object as *const ()),
@@ -274,8 +323,8 @@ fn env_table() -> Vec<usize> {
         ("MonitorEnter", returns_ok as *const ()),
         ("MonitorExit", returns_ok as *const ()),
         ("GetJavaVM", get_java_vm as *const ()),
-        ("NewWeakGlobalRef", same_reference as *const ()),
-        ("DeleteWeakGlobalRef", ignore_reference as *const ()),
+        ("NewWeakGlobalRef", hold_reference as *const ()),
+        ("DeleteWeakGlobalRef", release_reference as *const ()),
         ("NewDirectByteBuffer", new_direct_byte_buffer as *const ()),
         ("GetDirectBufferAddress", get_direct_buffer_address as *const ()),
         ("GetDirectBufferCapacity", get_direct_buffer_capacity as *const ()),
@@ -301,12 +350,21 @@ unsafe extern "C" fn attach_current_thread(_vm: *mut Vm, env: *mut *mut Env, _ar
 }
 
 unsafe extern "C" fn detach_current_thread(_vm: *mut Vm) -> Jint {
-    JNI_OK
+    let thread = current_thread();
+    with_heap(|h| {
+        if h.references.inside_a_call(thread) {
+            return JNI_ERR;
+        }
+        h.references.forget_thread(thread);
+        ATTACHED.with(|attached| attached.set(false));
+        JNI_OK
+    })
 }
 
 unsafe extern "C" fn get_env(_vm: *mut Vm, env: *mut *mut Env, _version: Jint) -> Jint {
-    unsafe { *env = java_env() };
-    JNI_OK
+    let attached = ATTACHED.with(Cell::get);
+    unsafe { *env = if attached { java_env() } else { std::ptr::null_mut() } };
+    if attached { JNI_OK } else { JNI_EDETACHED }
 }
 
 fn vm_table() -> Vec<usize> {
@@ -325,10 +383,12 @@ fn shared_env_table() -> *const usize {
 }
 
 thread_local! {
+    static ATTACHED: Cell<bool> = const { Cell::new(false) };
     static THREAD_ENV: *mut Env = Box::into_raw(Box::new(Env { functions: shared_env_table() }));
 }
 
 pub fn java_env() -> *mut Env {
+    ATTACHED.with(|attached| attached.set(true));
     THREAD_ENV.with(|env| *env)
 }
 
@@ -374,4 +434,74 @@ pub fn pending_exception() -> Option<String> {
 
 pub fn classes_seen() -> usize {
     with_heap(|h| h.classes_seen())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_function<T: Copy>(name: &str) -> T {
+        let slot = names::ENV_SLOTS.iter().position(|slot| *slot == name).unwrap();
+        let function = unsafe { *shared_env_table().add(slot) };
+        assert_eq!(size_of::<T>(), size_of::<usize>());
+        unsafe { std::mem::transmute_copy(&function) }
+    }
+
+    type NewString = unsafe extern "C" fn(*mut Env, *const c_char) -> Handle;
+    type OnReference = unsafe extern "C" fn(*mut Env, Handle) -> Handle;
+    type GetChars = unsafe extern "C" fn(*mut Env, Handle, *mut u8) -> *const c_char;
+    type ReleaseChars = unsafe extern "C" fn(*mut Env, Handle, *const c_char);
+
+    fn exists(handle: Handle) -> bool {
+        with_heap(|h| {
+            h.collect();
+            h.collect();
+            h.get(handle).is_some()
+        })
+    }
+
+    #[test]
+    fn native_code_controls_how_long_an_object_lives() {
+        let new_string: NewString = env_function("NewStringUTF");
+        let (delete_local, new_global, delete_global): (OnReference, OnReference, OnReference) =
+            (env_function("DeleteLocalRef"), env_function("NewGlobalRef"), env_function("DeleteGlobalRef"));
+        let (get_chars, release_chars): (GetChars, ReleaseChars) = (env_function("GetStringUTFChars"), env_function("ReleaseStringUTFChars"));
+        let env = java_env();
+        unsafe {
+            let text = new_string(env, c"kept".as_ptr());
+            assert!(exists(text));
+            new_global(env, text);
+            delete_local(env, text);
+            assert!(exists(text));
+            let chars = get_chars(env, text, std::ptr::null_mut());
+            delete_global(env, text);
+            assert!(exists(text));
+            assert_eq!(CStr::from_ptr(chars), c"kept");
+            release_chars(env, text, chars);
+            assert!(!exists(text));
+        }
+    }
+
+    #[test]
+    fn threads_attach_before_use_and_release_everything_when_they_detach_or_end() {
+        let new_string: NewString = env_function("NewStringUTF");
+        let vm = java_vm();
+        let handles = std::thread::spawn(move || unsafe {
+            let vm = java_vm();
+            let mut env = std::ptr::null_mut();
+            assert_eq!(get_env(vm, &mut env, JNI_VERSION_1_6), JNI_EDETACHED);
+            assert_eq!(attach_current_thread(vm, &mut env, std::ptr::null_mut()), JNI_OK);
+            assert_eq!(get_env(vm, &mut env, JNI_VERSION_1_6), JNI_OK);
+            let detached = new_string(env, c"detached".as_ptr());
+            assert!(exists(detached));
+            releasing_locals(|| assert_eq!(detach_current_thread(vm), JNI_ERR));
+            assert_eq!(detach_current_thread(vm), JNI_OK);
+            assert_eq!(get_env(vm, &mut env, JNI_VERSION_1_6), JNI_EDETACHED);
+            attach_current_thread(vm, &mut env, std::ptr::null_mut());
+            [detached, new_string(env, c"ended".as_ptr())]
+        })
+        .join()
+        .unwrap();
+        assert!(!vm.is_null() && handles.iter().all(|&handle| !exists(handle)));
+    }
 }
