@@ -42,6 +42,14 @@ logs.
 Once Roblox has started you can press `q` or close the terminal, and Roblox keeps
 running. Open `tetra` again to see its status, logs and session time, or to stop it.
 
+Tetra opens its launcher in a window. The installer adds it to your app menu on a
+first install, unless you pass `--no-shortcut`; `tetra shortcut` adds it later.
+To use the terminal launcher instead, set **opens as** to `terminal` on the
+launcher page, or run `tetra tui`. Without a display, Tetra uses the terminal.
+
+The window can be resized, and **interface size** (or ctrl plus, minus and 0)
+makes everything in it bigger or smaller.
+
 The **while playing** setting on the launcher page can do this for you: `close`
 quits the launcher once Roblox is running, and `reopen after` also opens it again
 in a new terminal window when Roblox closes. It uses `$TERMINAL` if set.

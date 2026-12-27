@@ -47,6 +47,8 @@ use crate::splash::Splash;
 
 const USAGE: &str = "Usage:
   tetra tui [libroblox.so]   open the terminal launcher (also the default in a terminal)
+  tetra gui                  the launcher in a window
+  tetra shortcut             add tetra to your app menu
   tetra install              download Roblox, or update it, from Google Play
   tetra install <apk>...     use your own APKs: files, a folder, or an .xapk, .apkm or .apks bundle
   tetra run [libroblox.so]   start the installed Roblox, or an unpacked APK (assets/ beside the library)
@@ -108,16 +110,22 @@ fn launch(library: &Path, check_headset: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), None | Some("tui" | "run" | "install" | "open" | "launcher-clear-data" | "launcher-clear-cache")) {
+    if matches!(args.first().map(String::as_str), None | Some("tui" | "gui" | "shortcut" | "run" | "install" | "open" | "launcher-clear-data" | "launcher-clear-cache")) {
         directories::adopt_quadra_vr()?;
     }
     match args.as_slice() {
-        [] if launcher::available() && std::env::var_os("TETRA_NO_SPLASH").is_none() => return launcher::run(None, launcher::Start::Menu),
+        [] if (launcher::available() || launcher::gui::available()) && std::env::var_os("TETRA_NO_SPLASH").is_none() => return launcher::open(),
+        [command] if command == "shortcut" => return launcher::add_shortcut(),
         [command] if command == "tui" => return launcher::run(None, launcher::Start::Menu),
         [command, library] if command == "tui" && library != "--returning" => return launcher::run(Some(Path::new(library).to_path_buf()), launcher::Start::Menu),
         [command, link] if command == "open" => return launcher::run(None, launcher::Start::Roblox(desktop_entry::place_in_link(link))),
         [command, returning] if command == "tui" && returning == "--returning" => return launcher::run(None, launcher::Start::Returning),
-        [command] if command == "reopen" => return launcher::reopen_when_roblox_closes(),
+        [command] if command == "reopen" => return launcher::reopen_when_roblox_closes(false),
+        [command, window] if command == "reopen" && window == "window" => return launcher::reopen_when_roblox_closes(true),
+        [command] if command == "gui" => return launcher::gui::run(None, launcher::Start::Menu),
+        [command, returning] if command == "gui" && returning == "--returning" => return launcher::gui::run(None, launcher::Start::Returning),
+        [command, open, link] if command == "gui" && open == "open" => return launcher::gui::run(None, launcher::Start::Roblox(desktop_entry::place_in_link(link))),
+        [command, library] if command == "gui" => return launcher::gui::run(Some(Path::new(library).to_path_buf()), launcher::Start::Menu),
         [command] if command == "launcher-clear-data" => return launcher::clear(launcher::ALL_DATA),
         [command] if command == "launcher-clear-cache" => return launcher::clear(launcher::CACHE),
         _ => {}

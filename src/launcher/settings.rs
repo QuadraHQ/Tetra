@@ -23,6 +23,8 @@ pub struct Settings {
     pub(super) in_game: InGame,
     pub(super) start_roblox: bool,
     while_playing: usize,
+    pub(super) interface: usize,
+    pub(super) window_scale: usize,
     pub(super) logo: bool,
     pub(super) rounded: bool,
     pub(super) compact: bool,
@@ -79,6 +81,8 @@ impl Default for Settings {
             in_game: InGame::default(),
             start_roblox: false,
             while_playing: 0,
+            interface: 0,
+            window_scale: 1,
             logo: true,
             rounded: true,
             compact: false,
@@ -151,6 +155,8 @@ pub(super) struct Section {
     pub title: &'static str,
     pub rows: &'static [Setting<Settings>],
 }
+
+pub(super) const WINDOW_SCALES: [&str; 6] = ["75%", "100%", "125%", "150%", "175%", "200%"];
 
 pub(super) const SECTIONS: [Section; 7] = [
     Section {
@@ -226,6 +232,8 @@ pub(super) const SECTIONS: [Section; 7] = [
         rows: &[
             toggle("start_roblox", "start roblox", "launch roblox as soon as tetra opens", |s| &mut s.start_roblox),
             choice("while_playing", "while playing", "close the launcher once roblox runs. reopen brings it back afterwards", |s| &mut s.while_playing, &["stay open", "close", "reopen after"]),
+            choice("interface", "opens as", "what tetra, the app menu entry and roblox links open", |s| &mut s.interface, &["window", "terminal"]),
+            choice("window_scale", "interface size", "size of everything in the window. ctrl plus, minus and 0 change it too", |s| &mut s.window_scale, &WINDOW_SCALES),
             toggle("menu_entry", "app menu entry", "list tetra with your other apps", |s| &mut s.menu_entry),
             toggle("link_handler", "roblox links", "open the play button on roblox.com with tetra", |s| &mut s.link_handler),
             choice("accent", "accent", "color of the launcher", |s| &mut s.accent, &["tetra", "ocean", "forest", "sunset", "mono"]),
@@ -312,6 +320,13 @@ fn path() -> PathBuf {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WhilePlaying {
     StayOpen,
     Close,
@@ -319,6 +334,23 @@ pub(super) enum WhilePlaying {
 }
 
 impl Settings {
+    pub(super) fn zoom(self) -> f32 {
+        [0.75, 1.0, 1.25, 1.5, 1.75, 2.0][self.window_scale]
+    }
+
+    pub(super) fn zoomed(mut self, key: Zoom) -> Self {
+        self.window_scale = match key {
+            Zoom::In => (self.window_scale + 1).min(WINDOW_SCALES.len() - 1),
+            Zoom::Out => self.window_scale.saturating_sub(1),
+            Zoom::Reset => Self::default().window_scale,
+        };
+        self
+    }
+
+    pub(super) fn opens_window(self) -> bool {
+        self.interface == 0
+    }
+
     pub(super) fn while_playing(self) -> WhilePlaying {
         [WhilePlaying::StayOpen, WhilePlaying::Close, WhilePlaying::ReopenAfter][self.while_playing]
     }
@@ -502,6 +534,15 @@ pub fn live() -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zooming_stops_at_both_ends_and_resets() {
+        let settings = Settings::default();
+        assert_eq!(settings.zoom(), 1.0);
+        assert_eq!((0..9).fold(settings, |settings, _| settings.zoomed(Zoom::In)).zoom(), 2.0);
+        assert_eq!((0..9).fold(settings, |settings, _| settings.zoomed(Zoom::Out)).zoom(), 0.75);
+        assert_eq!(settings.zoomed(Zoom::In).zoomed(Zoom::Reset).zoom(), 1.0);
+    }
 
     fn every_setting() -> impl Iterator<Item = &'static Setting<Settings>> {
         SECTIONS.iter().flat_map(|section| section.rows)

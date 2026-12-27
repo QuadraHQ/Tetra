@@ -51,20 +51,26 @@ fn installed_terminal() -> Option<(PathBuf, &'static [&'static str])> {
     terminal(std::env::var_os("TERMINAL"), find_program)
 }
 
-pub(super) fn watch_for_the_end() -> Result<()> {
-    installed_terminal().context("found no terminal to reopen in; set TERMINAL to yours")?;
+pub(super) fn watch_for_the_end(windowed: bool) -> Result<()> {
+    if !windowed {
+        installed_terminal().context("found no terminal to reopen in; set TERMINAL to yours")?;
+    }
     let mut command = Command::new(crate::directories::executable()?);
-    command.arg("reopen").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.arg("reopen").args(windowed.then_some("window")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe { command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
     command.spawn().context("starting the watcher that reopens the launcher")?;
     Ok(())
 }
 
-pub fn reopen_when_roblox_closes() -> Result<()> {
+pub fn reopen_when_roblox_closes(windowed: bool) -> Result<()> {
     while Session::running().is_some() {
         std::thread::sleep(WAIT_INTERVAL);
     }
     if lock_file()?.try_lock().is_err() {
+        return Ok(());
+    }
+    if windowed {
+        Command::new(crate::directories::executable()?).args(["gui", "--returning"]).spawn().context("reopening the launcher")?;
         return Ok(());
     }
     let (program, arguments) = installed_terminal().context("found no terminal to reopen in")?;

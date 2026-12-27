@@ -1,6 +1,6 @@
 [package]
 name = "tetra"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 license = "MIT"
 
@@ -8,6 +8,7 @@ license = "MIT"
 ab_glyph = "0.2.33"
 anyhow = "1.0.105"
 ash = { version = "0.38", default-features = false, features = ["std"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wayland", "x11", "glow", "clipboard"] }
 flate2 = "1"
 libc = "0.2.191"
 libloading = "0.8.9"

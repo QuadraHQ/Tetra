@@ -8,6 +8,8 @@ BIN_HOME=${XDG_BIN_HOME:-$HOME/.local/bin}
 TETRA_PATH=$BIN_HOME/tetra
 
 quadra=ask
+shortcut=yes
+fresh=no
 tag=
 work=
 
@@ -24,6 +26,7 @@ as well. Run it again to update.
 Options:
   --quadra         install Quadra too, without asking
   --no-quadra      do not install Quadra, without asking
+  --no-shortcut    do not add Tetra to your app menu
   --version TAG    install that release, for example v0.4.1
   -h, --help       show this help
 USAGE
@@ -39,6 +42,7 @@ parse_arguments() {
         case $1 in
             --quadra) quadra=yes ;;
             --no-quadra) quadra=no ;;
+            --no-shortcut) shortcut=no ;;
             --version)
                 [ $# -ge 2 ] || fail "--version needs a release tag."
                 [[ $2 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$2' is not a release tag like v0.4.1."
@@ -99,6 +103,7 @@ install_tetra() {
         problem=$(cat "$work/problem")
         [[ $problem == *libSDL3* ]] || fail "Tetra does not start on this computer: $problem"
     fi
+    [ -e "$TETRA_PATH" ] || fresh=yes
     mkdir -p "$BIN_HOME"
     install -m 755 "$work/tetra" "$TETRA_PATH.new"
     mv -f -- "$TETRA_PATH.new" "$TETRA_PATH"
@@ -106,6 +111,13 @@ install_tetra() {
     if [ -n "$problem" ]; then
         command=$(sdl_command)
         say "Tetra needs SDL3 to start. Install it with: ${command:-your package manager}"
+    fi
+}
+
+add_shortcut() {
+    [ "$shortcut" = yes ] && [ "$fresh" = yes ] || return 0
+    if "$TETRA_PATH" shortcut >/dev/null 2>&1; then
+        say "Added Tetra to your app menu"
     fi
 }
 
@@ -145,6 +157,7 @@ main() {
     work=$(mktemp -d) || fail "could not create a temporary folder."
     download_tetra
     install_tetra
+    add_shortcut
     if wants_quadra; then
         install_quadra
     fi

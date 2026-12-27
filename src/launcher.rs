@@ -1,5 +1,6 @@
 mod advanced;
 mod field;
+pub mod gui;
 mod in_game;
 mod overlay;
 mod playtime;
@@ -261,6 +262,7 @@ struct Launcher {
     failed: bool,
     ready: bool,
     stays_open: bool,
+    windowed: bool,
     progress: Option<u8>,
     logs: VecDeque<String>,
     problems_only: bool,
@@ -299,10 +301,25 @@ impl Launcher {
             failed: loaded.is_err(),
             ready: false,
             stays_open: false,
+            windowed: false,
             progress: None,
             logs: VecDeque::new(),
             problems_only: false,
             scroll: 0,
+        }
+    }
+
+    fn begin(&mut self, start_with: Start) {
+        let running = self.watch_running_roblox();
+        match start_with {
+            Start::Roblox(Some(_)) if running => self.add_log("Roblox is already running; stop it, then open the link again to join"),
+            _ if running => {}
+            Start::Roblox(place) => {
+                self.joining = place;
+                self.start(JobKind::Roblox);
+            }
+            Start::Menu if self.settings.start_roblox && self.library().is_some() => self.start(JobKind::Roblox),
+            Start::Menu | Start::Returning => {}
         }
     }
 
@@ -464,7 +481,7 @@ impl Launcher {
         match self.settings.while_playing() {
             WhilePlaying::StayOpen => false,
             WhilePlaying::Close => true,
-            WhilePlaying::ReopenAfter => match reopen::watch_for_the_end() {
+            WhilePlaying::ReopenAfter => match reopen::watch_for_the_end(self.windowed) {
                 Ok(()) => true,
                 Err(error) => {
                     self.stays_open = true;
@@ -712,11 +729,12 @@ fn edit(text: &mut String, event: KeyEvent) {
 }
 
 fn apply_outside_the_launcher(before: Settings, after: Settings) -> Result<()> {
-    if after.menu_entry != before.menu_entry {
-        crate::desktop_entry::set_menu_entry(after.menu_entry)?;
+    let switched = after.opens_window() != before.opens_window();
+    if after.menu_entry != before.menu_entry || (switched && after.menu_entry) {
+        crate::desktop_entry::set_menu_entry(after.menu_entry, after.opens_window())?;
     }
-    if after.link_handler != before.link_handler {
-        crate::desktop_entry::set_link_handler(after.link_handler)?;
+    if after.link_handler != before.link_handler || (switched && after.link_handler) {
+        crate::desktop_entry::set_link_handler(after.link_handler, after.opens_window())?;
     }
     if after.mods_folder && !before.mods_folder {
         crate::mods::create_folder()?;
@@ -740,6 +758,32 @@ fn wait_for_terminal(timeout: Duration) -> bool {
     terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
+fn refresh_app_entries(settings: Settings) -> Result<()> {
+    if settings.menu_entry {
+        crate::desktop_entry::set_menu_entry(true, settings.opens_window())?;
+    }
+    if settings.link_handler {
+        crate::desktop_entry::set_link_handler(true, settings.opens_window())?;
+    }
+    Ok(())
+}
+
+pub fn add_shortcut() -> Result<()> {
+    let mut settings = Settings::load()?;
+    settings.menu_entry = true;
+    refresh_app_entries(settings)?;
+    settings.save()
+}
+
+pub fn open() -> Result<()> {
+    let window = gui::available() && Settings::load().map_or(true, Settings::opens_window);
+    if window || (!available() && gui::available()) {
+        gui::run(None, Start::Menu)
+    } else {
+        run(None, Start::Menu)
+    }
+}
+
 pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     ensure!(available(), "the launcher requires an interactive terminal");
     let stop = Arc::new(AtomicBool::new(false));
@@ -757,22 +801,15 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     let _open = reopen::mark_open()?;
     let mut terminal = ratatui::try_init()?;
     let mut launcher = Launcher::new(library);
+    if let Err(error) = refresh_app_entries(launcher.settings) {
+        launcher.add_log(&format!("{error:#}"));
+    }
     launcher.check_for_roblox_update();
     let played = playtime::total();
     if !played.is_zero() {
         launcher.add_log(&playtime::describe(played));
     }
-    let running = launcher.watch_running_roblox();
-    match start_with {
-        Start::Roblox(Some(_)) if running => launcher.add_log("Roblox is already running; stop it, then open the link again to join"),
-        _ if running => {}
-        Start::Roblox(place) => {
-            launcher.joining = place;
-            launcher.start(JobKind::Roblox);
-        }
-        Start::Menu if launcher.settings.start_roblox && launcher.library().is_some() => launcher.start(JobKind::Roblox),
-        Start::Menu | Start::Returning => {}
-    }
+    launcher.begin(start_with);
     let start = Instant::now();
     let color = std::env::var_os("NO_COLOR").is_none();
     while !stop.load(Ordering::Relaxed) {
