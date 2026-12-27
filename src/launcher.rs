@@ -4,6 +4,7 @@ mod in_game;
 mod overlay;
 mod playtime;
 mod process;
+mod session;
 mod settings;
 mod view;
 
@@ -30,6 +31,7 @@ use crate::device;
 use crate::install::Installed;
 use advanced::TEXT_SETTINGS;
 use in_game::InGame;
+use process::Ending;
 use settings::{PRESETS, SECTIONS};
 
 const CHILD_ENV: &str = "TETRA_LAUNCHER_CHILD";
@@ -37,8 +39,9 @@ const MAX_LOG_LINES: usize = 500;
 const FRAME_INTERVAL: Duration = Duration::from_millis(65);
 const INSTALL_SOURCES: [(&str, &str); 2] = [
     ("download it", "get the latest roblox from google play through quadra's manifest server"),
-    ("use my own apks", "a roblox file or folder you already have. it must be the x86_64 version"),
+    ("use my own apks", "a roblox file or folder you already have. it must be the version for your processor"),
 ];
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 pub const VR_WARNING: &str = "VR is EXPERIMENTAL and may be buggy";
 
@@ -169,7 +172,14 @@ pub fn is_child() -> bool {
     std::env::var_os(CHILD_ENV).is_some()
 }
 
+pub fn report_closed() {
+    if is_child() {
+        eprintln!("{}", session::CLOSED);
+    }
+}
+
 pub fn report_status(status: &str) {
+    playtime::count_while_running();
     if is_child() {
         eprintln!("tetra-ready {status}");
     }
@@ -237,6 +247,7 @@ struct Launcher {
     draft: String,
     draft_mistake: Option<String>,
     joining: Option<i64>,
+    looked_for_roblox: Instant,
     loading_screen: bool,
     selected: usize,
     page: Page,
@@ -270,6 +281,7 @@ impl Launcher {
             draft: String::new(),
             draft_mistake: None,
             joining: None,
+            looked_for_roblox: Instant::now(),
             loading_screen: false,
             selected: 0,
             page: Page::Home,
@@ -353,6 +365,9 @@ impl Launcher {
 
     fn start_with(&mut self, kind: JobKind, target: Option<PathBuf>) {
         self.page = Page::Home;
+        if kind != JobKind::Install && self.watch_running_roblox() {
+            return;
+        }
         self.ready = false;
         self.loading_screen = matches!(kind, JobKind::Roblox | JobKind::Install);
         self.failed = false;
@@ -376,35 +391,51 @@ impl Launcher {
         self.failed = true;
     }
 
+    fn watch_running_roblox(&mut self) -> bool {
+        self.looked_for_roblox = Instant::now();
+        let Some(job) = process::Job::already_running() else { return false };
+        self.job = Some(job);
+        self.ready = false;
+        self.failed = false;
+        self.progress = None;
+        self.loading_screen = self.page == Page::Home;
+        self.scroll = 0;
+        self.logs.clear();
+        self.status = "Roblox is already running".into();
+        true
+    }
+
+    fn look_for_running_roblox(&mut self) {
+        if self.job.is_none() && self.looked_for_roblox.elapsed() >= LOOK_INTERVAL {
+            self.watch_running_roblox();
+        }
+    }
+
     fn poll_job(&mut self) {
         let Some(mut job) = self.job.take() else { return };
         job.sample();
         match job.read(|line| self.receive(line)) {
             Ok(None) => self.job = Some(job),
-            Ok(Some(exit)) => {
+            Ok(Some(ending)) => {
                 self.progress = None;
                 if job.kind == JobKind::Install {
                     self.installed = crate::install::current();
-                    self.roblox_update &= !exit.success();
+                    self.roblox_update &= !matches!(ending, Ending::Completed);
                 }
                 if let Some(summary) = job.summary() {
                     self.add_log(&summary);
                 }
                 if job.kind == JobKind::Roblox && self.ready {
-                    match playtime::add(job.elapsed()) {
-                        Ok(played) => self.add_log(&playtime::describe(played)),
-                        Err(error) => self.add_log(&format!("warning: could not save the playtime ({error:#})")),
-                    }
+                    self.add_log(&playtime::describe(playtime::total()));
                 }
-                if job.stop_requested() {
-                    self.status = job.kind.stopped().into();
-                    self.add_log(job.kind.stopped());
-                } else if exit.success() {
-                    self.status = job.kind.completion().into();
-                    self.add_log(job.kind.completion());
-                } else {
-                    self.failure(format!("{} failed ({exit}). See the logs below.", job.kind.initial_status()));
-                }
+                let status = match ending {
+                    Ending::Stopped => job.kind.stopped(),
+                    Ending::Completed => job.kind.completion(),
+                    Ending::Failed(_) if job.kind == JobKind::Roblox && self.ready => return self.failure("Roblox closed unexpectedly. See the logs below.".into()),
+                    Ending::Failed(reason) => return self.failure(format!("{} failed ({reason}). See the logs below.", job.kind.initial_status())),
+                };
+                self.status = status.into();
+                self.add_log(status);
             }
             Err(error) => self.failure(format!("{error:#}")),
         }
@@ -418,7 +449,8 @@ impl Launcher {
         match action {
             Action::Launch => self.job.is_some() && !self.running(JobKind::Roblox),
             Action::Install => self.given_library.is_some() || (self.job.is_some() && !self.running(JobKind::Install)),
-            Action::ClearCache | Action::ClearData | Action::Quit => self.job.is_some(),
+            Action::ClearCache | Action::ClearData => self.job.is_some(),
+            Action::Quit => self.job.is_some() && !self.running(JobKind::Roblox),
             _ => false,
         }
     }
@@ -434,6 +466,11 @@ impl Launcher {
         };
         let before = settings;
         change(&mut settings);
+        if settings.vr && !before.vr && !crate::arch::SUPPORTS_VR {
+            self.failure(format!("VR does not work on {} yet", crate::arch::NAME));
+            self.page = Page::Home;
+            return;
+        }
         if settings.vr && !before.vr && self.page != Page::ConfirmVr {
             self.page = Page::ConfirmVr;
             return;
@@ -586,6 +623,7 @@ impl Launcher {
         if self.shows_loading_screen() {
             match (code, self.job.as_mut()) {
                 (KeyCode::Char('s'), Some(job)) => job.stop(),
+                (KeyCode::Char('q'), Some(job)) if job.kind == JobKind::Roblox => return true,
                 (KeyCode::Esc | KeyCode::Enter, _) => self.loading_screen = false,
                 _ => {}
             }
@@ -618,7 +656,7 @@ impl Launcher {
     fn can_quit(&mut self) -> bool {
         if let Some(job) = &self.job {
             let message = match job.kind {
-                JobKind::Roblox => "Stop Roblox before quitting.",
+                JobKind::Roblox => return true,
                 JobKind::Install => "Cancel the install before quitting.",
                 JobKind::ClearCache | JobKind::ClearData => "Wait for maintenance to finish before quitting.",
             };
@@ -689,7 +727,10 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     if !played.is_zero() {
         launcher.add_log(&playtime::describe(played));
     }
+    let running = launcher.watch_running_roblox();
     match start_with {
+        Start::Roblox(Some(_)) if running => launcher.add_log("Roblox is already running; stop it, then open the link again to join"),
+        _ if running => {}
         Start::Roblox(place) => {
             launcher.joining = place;
             launcher.start(JobKind::Roblox);
@@ -700,6 +741,7 @@ pub fn run(library: Option<PathBuf>, start_with: Start) -> Result<()> {
     let start = Instant::now();
     let color = std::env::var_os("NO_COLOR").is_none();
     while !stop.load(Ordering::Relaxed) {
+        launcher.look_for_running_roblox();
         launcher.poll_job();
         launcher.poll_roblox_update();
         terminal.draw(|frame| view::draw(frame, &launcher, start.elapsed(), color))?;

@@ -26,11 +26,11 @@ unsafe extern "C" fn delete(configuration: *mut AConfiguration) {
 unsafe extern "C" fn from_asset_manager(_configuration: *mut AConfiguration, _manager: usize) {}
 
 unsafe extern "C" fn get_language(configuration: *const AConfiguration, out: *mut c_char) {
-    unsafe { std::ptr::copy_nonoverlapping((*configuration).language.as_ptr(), out as *mut u8, 2) };
+    unsafe { std::ptr::copy_nonoverlapping((*configuration).language.as_ptr(), out.cast::<u8>(), 2) };
 }
 
 unsafe extern "C" fn get_country(configuration: *const AConfiguration, out: *mut c_char) {
-    unsafe { std::ptr::copy_nonoverlapping((*configuration).country.as_ptr(), out as *mut u8, 2) };
+    unsafe { std::ptr::copy_nonoverlapping((*configuration).country.as_ptr(), out.cast::<u8>(), 2) };
 }
 
 unsafe extern "C" fn get_screen_size(_configuration: *const AConfiguration) -> c_int {

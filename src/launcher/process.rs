@@ -1,18 +1,29 @@
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use super::session::{self, Session};
 use super::{Advanced, CHILD_ENV, JobKind, STOP_GRACE, Settings};
+
+const READS_PER_FRAME: usize = 256;
+
+enum Output {
+    Pipe(UnixStream),
+    Session(File),
+}
 
 pub struct Job {
     pub kind: JobKind,
-    child: Child,
-    output: UnixStream,
+    child: Option<Child>,
+    session: Option<Session>,
+    output: Output,
     pending: Vec<u8>,
     started: Instant,
     sampled: Instant,
@@ -23,6 +34,18 @@ pub struct Job {
     cpu_total: f64,
     cpu_samples: u32,
     stopping: Option<Instant>,
+    stopped_elsewhere: bool,
+    closed: bool,
+}
+
+pub enum Ending {
+    Completed,
+    Stopped,
+    Failed(String),
+}
+
+fn leave_the_terminal() -> io::Result<()> {
+    if unsafe { libc::setsid() } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 fn runtime_command(settings: &Settings, executable: &Path, limiter: Option<&Path>, wrapper: &[String]) -> Command {
@@ -52,10 +75,14 @@ impl Job {
         if kind == JobKind::Roblox && target.is_none() {
             bail!("Roblox is not installed yet; choose install roblox first");
         }
-        let (output, writer) = UnixStream::pair()?;
-        output.set_nonblocking(true)?;
-        let stderr = OwnedFd::from(writer.try_clone()?);
-        let stdout = OwnedFd::from(writer);
+        let (output, stdout, stderr) = if kind == JobKind::Roblox {
+            let (reader, writer) = session::new_output()?;
+            (Output::Session(reader), OwnedFd::from(writer.try_clone()?), OwnedFd::from(writer))
+        } else {
+            let (reader, writer) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            (Output::Pipe(reader), OwnedFd::from(writer.try_clone()?), OwnedFd::from(writer))
+        };
         let executable = std::env::current_exe()?;
         let mut command = if kind == JobKind::Roblox {
             let limiter = find_program("systemd-run");
@@ -80,6 +107,7 @@ impl Job {
             command.arg(target);
         }
         if kind == JobKind::Roblox {
+            unsafe { command.pre_exec(leave_the_terminal) };
             command.args(["--fps", settings.fps_argument()]);
             if let Some(place) = place {
                 command.args(["--place", &place.to_string()]);
@@ -95,38 +123,82 @@ impl Job {
             }
         }
         let child = command.spawn().context("starting the launcher task")?;
+        let session = if kind == JobKind::Roblox { Session::of(child.id()) } else { None };
+        let job = Self::watching(kind, child.id(), Some(child), session, output);
+        if let Some(session) = session
+            && let Err(error) = session.save()
+        {
+            session.signal(libc::SIGKILL);
+            return Err(error.context("remembering the Roblox that is running"));
+        }
+        Ok(job)
+    }
+
+    pub fn already_running() -> Option<Self> {
+        let session = Session::running()?;
+        let output = session::existing_output().ok()?;
+        Some(Self::watching(JobKind::Roblox, session.pid, None, Some(session), Output::Session(output)))
+    }
+
+    fn watching(kind: JobKind, pid: u32, child: Option<Child>, session: Option<Session>, output: Output) -> Self {
         let now = Instant::now();
-        let usage = crate::metrics::ProcessUsage::new(child.id());
-        Ok(Self {
+        Self {
             kind,
             child,
+            session,
             output,
             pending: Vec::new(),
             started: now,
             sampled: now,
-            usage,
+            usage: crate::metrics::ProcessUsage::new(pid),
             cpu: None,
             ram: None,
             peak_ram: 0,
             cpu_total: 0.0,
             cpu_samples: 0,
             stopping: None,
-        })
+            stopped_elsewhere: false,
+            closed: false,
+        }
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        self.session.map_or_else(|| self.started.elapsed(), |session| session.elapsed())
     }
 
     pub fn stop(&mut self) {
         if self.stopping.is_none() {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            if let Some(session) = &self.session {
+                session.note_stopping();
+            }
+            self.signal(libc::SIGTERM);
             self.stopping = Some(Instant::now());
         }
     }
 
-    pub fn stop_requested(&self) -> bool {
-        self.stopping.is_some()
+    fn signal(&self, signal: i32) {
+        match (&self.session, &self.child) {
+            (Some(session), _) => session.signal(signal),
+            (None, Some(child)) => drop(unsafe { libc::kill(child.id() as i32, signal) }),
+            (None, None) => {}
+        }
+    }
+
+    fn ending(&mut self) -> Result<Option<Ending>> {
+        let exit = match self.child.as_mut() {
+            Some(child) => match child.try_wait()? {
+                None => return Ok(None),
+                exit => exit,
+            },
+            None => None,
+        };
+        Ok(Some(if self.stopping.is_some() || self.stopped_elsewhere {
+            Ending::Stopped
+        } else if self.closed || exit.is_some_and(|exit| exit.success()) {
+            Ending::Completed
+        } else {
+            Ending::Failed(exit.map_or_else(|| String::from("closed unexpectedly"), |exit| exit.to_string()))
+        }))
     }
 
     pub fn summary(&self) -> Option<String> {
@@ -142,7 +214,7 @@ impl Job {
     pub fn sample(&mut self) {
         let now = Instant::now();
         if self.stopping.is_some_and(|since| now.duration_since(since) > STOP_GRACE) {
-            let _ = self.child.kill();
+            self.signal(libc::SIGKILL);
         }
         if now.duration_since(self.sampled) < Duration::from_millis(500) {
             return;
@@ -156,16 +228,37 @@ impl Job {
         }
     }
 
-    pub fn read(&mut self, mut line: impl FnMut(&str)) -> Result<Option<ExitStatus>> {
+    fn is_running(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => self.session.is_some_and(|session| session.is_alive()),
+        }
+    }
+
+    fn take_line(&mut self, forward: &mut impl FnMut(&str)) {
+        match String::from_utf8_lossy(&self.pending).trim_end_matches(['\r', '\n']) {
+            session::CLOSED if self.session.is_some() => self.closed = true,
+            session::STOPPING if self.session.is_some() => self.stopped_elsewhere = true,
+            line => forward(line),
+        }
+        self.pending.clear();
+    }
+
+    pub fn read(&mut self, mut line: impl FnMut(&str)) -> Result<Option<Ending>> {
         let mut buffer = [0; 8192];
-        for _ in 0..32 {
-            let read = match self.output.read(&mut buffer) {
+        let was_running = self.is_running();
+        for _ in 0..READS_PER_FRAME {
+            let read = match &mut self.output {
+                Output::Pipe(output) => output.read(&mut buffer),
+                Output::Session(output) => output.read(&mut buffer),
+            };
+            let read = match read {
+                Ok(0) if was_running && matches!(self.output, Output::Session(_)) => return Ok(None),
                 Ok(0) => {
                     if !self.pending.is_empty() {
-                        line(&String::from_utf8_lossy(&self.pending));
-                        self.pending.clear();
+                        self.take_line(&mut line);
                     }
-                    return Ok(self.child.try_wait()?);
+                    return self.ending();
                 }
                 Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -176,8 +269,7 @@ impl Job {
                 let remaining = 8192usize.saturating_sub(self.pending.len());
                 self.pending.extend_from_slice(&part[..part.len().min(remaining)]);
                 if part.ends_with(b"\n") {
-                    line(String::from_utf8_lossy(&self.pending).trim_end_matches(['\r', '\n']));
-                    self.pending.clear();
+                    self.take_line(&mut line);
                 }
             }
         }
@@ -187,9 +279,14 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if self.session.is_some() {
+            return;
+        }
+        if let Some(child) = self.child.as_mut()
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -197,6 +294,42 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watched(session: Session, output: File) -> Job {
+        Job::watching(JobKind::Roblox, session.pid, None, Some(session), Output::Session(output))
+    }
+
+    fn follow(mut job: Job) -> (Vec<String>, Ending) {
+        let mut lines = Vec::new();
+        for _ in 0..500 {
+            if let Some(ending) = job.read(|line| lines.push(line.to_owned())).unwrap() {
+                return (lines, ending);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the session never ended");
+    }
+
+    #[test]
+    fn a_second_launcher_sees_everything_and_leaving_does_not_stop_roblox() {
+        let path = std::env::temp_dir().join(format!("tetra-session-{}", std::process::id()));
+        for (last, completed) in [("echo tetra-closed", true), ("exit 0", false)] {
+            let script = format!("echo tetra-ready Roblox is running; sleep 0.4; echo later; {last}");
+            let mut child = Command::new("sh").args(["-c", &script]).stdout(File::create(&path).unwrap()).spawn().unwrap();
+            let session = Session::of(child.id()).unwrap();
+            let mut first = watched(session, File::open(&path).unwrap());
+            assert!(first.read(|_| {}).unwrap().is_none());
+            drop(first);
+            assert!(session.is_alive());
+            let output = File::open(&path).unwrap();
+            let second = std::thread::spawn(move || follow(watched(session, output)));
+            child.wait().unwrap();
+            let (lines, ending) = second.join().unwrap();
+            assert_eq!(lines, ["tetra-ready Roblox is running", "later"]);
+            assert_eq!(matches!(ending, Ending::Completed), completed);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_memory_limit_and_a_wrapper_go_in_front_of_the_runtime() {

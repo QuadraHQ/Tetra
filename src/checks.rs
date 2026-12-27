@@ -112,6 +112,7 @@ fn headset() -> Result<Headset> {
 
 pub fn run(splash: &Splash, check_headset: bool) -> Result<()> {
     splash.set_status("checking the desktop session");
+    crate::arch::check_stack_guard()?;
     let session = window_system()?;
     log!("checks: {session} session");
     let mut warnings = Vec::new();

@@ -3,7 +3,7 @@ use std::ffi::{CStr, c_char, c_int, c_long};
 use std::sync::Mutex;
 
 use super::register;
-use crate::log;
+use crate::{arch, log};
 
 const PROP_VALUE_MAX: usize = 92;
 
@@ -16,9 +16,9 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("ro.product.model", "Tetra"),
     ("ro.product.device", "tetra"),
     ("ro.product.name", "tetra"),
-    ("ro.product.cpu.abi", "x86_64"),
-    ("ro.product.cpu.abilist", "x86_64"),
-    ("ro.product.cpu.abilist64", "x86_64"),
+    ("ro.product.cpu.abi", arch::ANDROID_ABI),
+    ("ro.product.cpu.abilist", arch::ANDROID_ABI),
+    ("ro.product.cpu.abilist64", arch::ANDROID_ABI),
     ("ro.hardware", "quadrahq"),
     ("ro.debuggable", "0"),
     ("ro.kernel.qemu", "0"),
@@ -38,7 +38,7 @@ unsafe extern "C" fn system_property_get(name: *const c_char, value: *mut c_char
     }
     let bytes = &found.as_bytes()[..found.len().min(PROP_VALUE_MAX - 1)];
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), value as *mut u8, bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), bytes.len());
         *value.add(bytes.len()) = 0;
     }
     bytes.len() as c_int
@@ -86,9 +86,7 @@ unsafe extern "C" fn assert_failed(file: *const c_char, line: c_int, message: *c
 static mut STACK_CHECK_GUARD: u64 = 0;
 
 pub fn capture_stack_guard() {
-    let guard: u64;
-    unsafe { std::arch::asm!("mov {}, fs:0x28", out(reg) guard) };
-    unsafe { STACK_CHECK_GUARD = guard };
+    unsafe { STACK_CHECK_GUARD = arch::stack_guard() };
 }
 
 pub fn register(table: &mut HashMap<&'static str, usize>) {

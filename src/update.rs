@@ -7,12 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::arch::{CHECKSUM_ASSET, RELEASE_ASSET};
 use crate::log;
 use crate::splash::Splash;
 
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/QuadraHQ/Tetra/releases/latest";
-const BINARY_ASSET: &str = "tetra-x86_64-linux";
-const CHECKSUM_ASSET: &str = "tetra-x86_64-linux.sha256";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const SKIP_VARIABLE: &str = "TETRA_NO_UPDATE";
@@ -68,7 +67,7 @@ fn parse_release(body: &str) -> Result<Release> {
     let version = Version::parse(tag).with_context(|| format!("the release tag {tag} is not a version"))?;
     Ok(Release {
         version,
-        binary_url: asset_url(&release, BINARY_ASSET).with_context(|| format!("the release has no {BINARY_ASSET}"))?,
+        binary_url: asset_url(&release, RELEASE_ASSET).with_context(|| format!("the release has no {RELEASE_ASSET}"))?,
         checksum_url: asset_url(&release, CHECKSUM_ASSET).with_context(|| format!("the release has no {CHECKSUM_ASSET}"))?,
     })
 }
@@ -234,7 +233,7 @@ mod tests {
             "tag_name": "v0.2.0",
             "assets": [
                 {"name": CHECKSUM_ASSET, "browser_download_url": "https://example.test/sum"},
-                {"name": BINARY_ASSET, "browser_download_url": "https://example.test/bin"},
+                {"name": RELEASE_ASSET, "browser_download_url": "https://example.test/bin"},
             ],
         })
         .to_string();

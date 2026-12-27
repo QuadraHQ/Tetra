@@ -635,6 +635,7 @@ fn run_ui_loop(surface: Handle) -> Result<()> {
         for event in window::drain() {
             if !jni::releasing_locals(|| handle_input(&input, surface, &mut scene, event))? {
                 log!("runtime: window closed");
+                crate::launcher::report_closed();
                 unsafe { libc::_exit(0) };
             }
         }

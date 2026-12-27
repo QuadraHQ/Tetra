@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::Result;
+
+const COUNT_INTERVAL: Duration = Duration::from_secs(20);
 
 fn path() -> PathBuf {
     super::settings::config_dir().join("playtime.json")
@@ -13,10 +16,23 @@ pub(super) fn total() -> Duration {
     Duration::from_secs(seconds.unwrap_or_default())
 }
 
-pub(super) fn add(session: Duration) -> Result<Duration> {
-    let played = total() + session;
-    super::settings::replace_file(&path(), &played.as_secs().to_string())?;
-    Ok(played)
+pub(super) fn count_while_running() {
+    static COUNTING: Once = Once::new();
+    COUNTING.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(COUNT_INTERVAL);
+                if let Err(error) = add(COUNT_INTERVAL) {
+                    crate::log!("warning: could not save the playtime ({error:#})");
+                    return;
+                }
+            }
+        });
+    });
+}
+
+fn add(session: Duration) -> Result<()> {
+    super::settings::replace_file(&path(), &(total() + session).as_secs().to_string())
 }
 
 pub(super) fn describe(played: Duration) -> String {

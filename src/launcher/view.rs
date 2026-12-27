@@ -88,7 +88,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &Launcher, elapsed: Duration, color: boo
                 title: "use my own apks",
                 prompt: "type or paste the path",
                 typed: &app.own_apks,
-                help: "an .apk, .xapk, .apkm or .apks file, or a folder with the main apk and its x86_64 split",
+                help: "an .apk, .xapk, .apkm or .apks file, or a folder with the main apk and the split for your processor",
                 mistake: None,
             };
             text_view(frame, center, page, theme);
@@ -122,6 +122,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &Launcher, elapsed: Duration, color: boo
     logs_view(frame, logs, app, theme);
 
     let hint = match app.page {
+        Page::Home if app.running(JobKind::Roblox) => " ↑↓ select  enter open  e problems  q quit, roblox keeps running",
         Page::Home if app.job.is_some() => " ↑↓ select  enter open  pgup/pgdn logs  e problems",
         Page::Home => " ↑↓ select  enter open  pgup/pgdn logs  e problems  q quit",
         Page::InstallSource(_) => " ↑↓ select  enter choose  esc back",
@@ -184,7 +185,8 @@ fn loading_view(frame: &mut Frame<'_>, area: Rect, app: &Launcher, angle: f32, t
     let height = (rows.len() as u16).min(screen.height);
     let position = Rect::new(screen.x, screen.y + (screen.height - height) / 2, screen.width, height);
     frame.render_widget(Paragraph::new(rows.into_iter().map(|row| colored(row, theme)).collect::<Vec<_>>()).centered(), position);
-    frame.render_widget(Paragraph::new(" esc show the launcher  s stop").style(MUTED), footer);
+    let hint = if app.running(JobKind::Roblox) { " esc show the launcher  s stop  q quit, roblox keeps loading" } else { " esc show the launcher  s stop" };
+    frame.render_widget(Paragraph::new(hint).style(MUTED), footer);
 }
 
 fn runtime_view(frame: &mut Frame<'_>, area: Rect, app: &Launcher, angle: f32, theme: Theme) {

@@ -235,6 +235,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested if crate::loading_screen::showing() => {
                 log!("runtime: window closed while loading");
+                crate::launcher::report_closed();
                 unsafe { libc::_exit(0) };
             }
             WindowEvent::CloseRequested => push(InputEvent::Closed),

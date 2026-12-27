@@ -1,9 +1,7 @@
 use std::sync::Mutex;
 
-const THUNK_SIZE: usize = 32;
-const MOV_RDI_IMM64: [u8; 2] = [0x48, 0xbf];
-const MOV_RAX_IMM64: [u8; 2] = [0x48, 0xb8];
-const JMP_RAX: [u8; 2] = [0xff, 0xe0];
+use crate::arch::{self, THUNK_SIZE};
+
 const CHUNK: usize = 1 << 20;
 
 struct Pool {
@@ -32,12 +30,24 @@ pub fn thunk(handler: usize, arg: usize) -> usize {
     }
     let at = pool.cursor;
     pool.cursor += THUNK_SIZE;
-    let mut code = [0xccu8; THUNK_SIZE];
-    code[0..2].copy_from_slice(&MOV_RDI_IMM64);
-    code[2..10].copy_from_slice(&(arg as u64).to_le_bytes());
-    code[10..12].copy_from_slice(&MOV_RAX_IMM64);
-    code[12..20].copy_from_slice(&(handler as u64).to_le_bytes());
-    code[20..22].copy_from_slice(&JMP_RAX);
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, THUNK_SIZE) };
+    let code = arch::thunk_code(handler, arg);
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, THUNK_SIZE);
+        arch::publish_code(at, THUNK_SIZE);
+    }
     at
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_thunk_calls_its_handler_with_its_argument() {
+        extern "C" fn double(value: usize) -> usize {
+            value * 2
+        }
+        for value in [21, 1 << 40] {
+            let thunk: extern "C" fn(usize) -> usize = unsafe { std::mem::transmute(super::thunk(double as *const () as usize, value)) };
+            assert_eq!(thunk(7), value * 2);
+        }
+    }
 }

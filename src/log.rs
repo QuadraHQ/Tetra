@@ -7,11 +7,15 @@ use std::sync::{Mutex, OnceLock};
 pub static ECHO: AtomicBool = AtomicBool::new(true);
 static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
-pub fn log_dir() -> PathBuf {
+pub fn state_dir() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
-    state.join("tetra/logs")
+    state.join("tetra")
+}
+
+pub fn log_dir() -> PathBuf {
+    state_dir().join("logs")
 }
 
 fn file() -> Option<&'static Mutex<File>> {

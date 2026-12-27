@@ -7,7 +7,10 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     container: debian:testing
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git libsdl3-dev pkg-config

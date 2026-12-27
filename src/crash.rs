@@ -1,6 +1,6 @@
 use std::ffi::{c_int, c_void};
 
-use crate::loader;
+use crate::{arch, loader};
 
 const FATAL_SIGNALS: [c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
 const LEAVE_SPLASH: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
@@ -51,18 +51,18 @@ fn describe(addr: usize) -> String {
 
 extern "C" fn on_fatal_signal(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     let context = unsafe { &*(context as *const libc::ucontext_t) };
-    let rip = context.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-    let rsp = context.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
+    let program_counter = arch::program_counter(context);
+    let stack_pointer = arch::stack_pointer(context);
     let fault = unsafe { (*info).si_addr() } as usize;
     unsafe { libc::write(libc::STDERR_FILENO, LEAVE_SPLASH.as_ptr().cast(), LEAVE_SPLASH.len()) };
-    let headline = format!("crash: signal {signal} at {rip:#x}\n");
+    let headline = format!("crash: signal {signal} at {program_counter:#x}\n");
     unsafe { libc::write(libc::STDERR_FILENO, headline.as_ptr().cast(), headline.len()) };
-    let stack_end = current_stack_end().unwrap_or(rsp);
-    let mut report = format!("crash: signal {signal} at {} touching {fault:#x}\n", describe(rip));
+    let stack_end = current_stack_end().unwrap_or(stack_pointer);
+    let mut report = format!("crash: signal {signal} at {} touching {fault:#x}\n", describe(program_counter));
     let mut return_addresses: Vec<(usize, usize)> = Vec::new();
-    let slots = STACK_SLOTS_SCANNED.min(stack_end.saturating_sub(rsp) / 8);
+    let slots = STACK_SLOTS_SCANNED.min(stack_end.saturating_sub(stack_pointer) / 8);
     for depth in 0..slots {
-        let value = unsafe { *((rsp + depth * 8) as *const usize) };
+        let value = unsafe { *((stack_pointer + depth * 8) as *const usize) };
         if !looks_like_code(value) {
             continue;
         }

@@ -8,7 +8,14 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            asset: tetra-x86_64-linux
+          - runner: ubuntu-24.04-arm
+            asset: tetra-aarch64-linux
+    runs-on: ${{ matrix.runner }}
     container: debian:testing
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git libsdl3-dev pkg-config
@@ -24,12 +31,12 @@ jobs:
       - name: Package the release
         run: |
           mkdir dist
-          cp target/release/tetra dist/tetra-x86_64-linux
+          cp target/release/tetra dist/${{ matrix.asset }}
           cd dist
-          sha256sum tetra-x86_64-linux > tetra-x86_64-linux.sha256
+          sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: tetra-x86_64-linux
+          name: ${{ matrix.asset }}
           path: dist/
 
   publish:
@@ -41,7 +48,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: tetra-x86_64-linux
+          pattern: tetra-*
+          merge-multiple: true
           path: dist
       - name: Publish the GitHub release
         env:

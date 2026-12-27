@@ -66,7 +66,7 @@ unsafe extern "C" fn get_string_utf_region(_env: *mut Env, string: Handle, start
         if let Some(units) = s.utf16.get(start..start + length) {
             let text = String::from_utf16_lossy(units);
             unsafe {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), buffer as *mut u8, text.len());
+                std::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u8>(), text.len());
                 *buffer.add(text.len()) = 0;
             }
         }

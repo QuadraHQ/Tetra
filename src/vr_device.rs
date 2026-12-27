@@ -158,8 +158,8 @@ extern "C" fn tracked_state(out: *mut u8, device: *const u8) -> *mut u8 {
 }
 
 fn write_protected(address: usize, value: usize) -> Result<()> {
-    let page = address & !0xfff;
-    let span = (address + 8 - page + 0xfff) & !0xfff;
+    let page = address & !(crate::arch::page_size() - 1);
+    let span = (address + 8 - page).next_multiple_of(crate::arch::page_size());
     unsafe {
         if libc::mprotect(page as *mut libc::c_void, span, libc::PROT_READ | libc::PROT_WRITE) != 0 {
             bail!("could not unprotect {address:#x}");

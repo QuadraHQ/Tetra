@@ -9,11 +9,11 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
+use crate::arch::{self, Relocation};
 use crate::log;
 
-const PAGE: usize = 4096;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_GNU_RELRO: u32 = 0x6474e552;
@@ -36,13 +36,6 @@ const DT_ANDROID_RELA: i64 = 0x6000_0011;
 const DT_ANDROID_RELASZ: i64 = 0x6000_0012;
 const DT_ANDROID_RELR: i64 = 0x6fff_e000;
 const DT_ANDROID_RELRSZ: i64 = 0x6fff_e001;
-
-const R_X86_64_NONE: u32 = 0;
-const R_X86_64_64: u32 = 1;
-const R_X86_64_GLOB_DAT: u32 = 6;
-const R_X86_64_JUMP_SLOT: u32 = 7;
-const R_X86_64_RELATIVE: u32 = 8;
-const R_X86_64_IRELATIVE: u32 = 37;
 
 const STB_WEAK: u8 = 2;
 const SHN_UNDEF: u16 = 0;
@@ -119,11 +112,11 @@ pub struct LoadedRegion {
 }
 
 fn page_down(v: usize) -> usize {
-    v & !(PAGE - 1)
+    v & !(arch::page_size() - 1)
 }
 
 fn page_up(v: usize) -> usize {
-    (v + PAGE - 1) & !(PAGE - 1)
+    page_down(v + arch::page_size() - 1)
 }
 
 fn read_struct<T: Copy>(data: &[u8], at: usize) -> Result<T> {
@@ -149,12 +142,17 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let data = FileMap::new(&file).with_context(|| format!("mapping {}", path.display()))?;
     let header: ElfHeader = read_struct(&data, 0)?;
-    if &header.ident[..4] != b"\x7fELF" || header.ident[4] != 2 || header.machine != 62 {
-        bail!("{} is not an x86_64 ELF library", path.display());
+    if &header.ident[..4] != b"\x7fELF" || header.ident[4] != 2 || header.machine != arch::ELF_MACHINE {
+        bail!("{} is not an {} ELF library", path.display(), arch::NAME);
     }
     let phdrs: Vec<ProgramHeader> = (0..header.phnum as usize)
         .map(|i| read_struct(&data, header.phoff as usize + i * header.phentsize as usize))
         .collect::<Result<_>>()?;
+    ensure!(
+        phdrs.iter().filter(|p| p.kind == PT_LOAD).all(|p| p.vaddr % arch::page_size() as u64 == p.offset % arch::page_size() as u64),
+        "this Roblox does not support a kernel with {} KiB memory pages",
+        arch::page_size() / 1024
+    );
     let span = phdrs
         .iter()
         .filter(|p| p.kind == PT_LOAD)
@@ -238,25 +236,23 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
         let kind = (rela.info & 0xffff_ffff) as u32;
         let index = (rela.info >> 32) as usize;
         let slot = (base + rela.offset as usize) as *mut usize;
-        let value = match kind {
-            R_X86_64_NONE => continue,
-            R_X86_64_RELATIVE => {
+        let Some(relocation) = arch::relocation(kind) else { bail!("unsupported relocation type {kind} at {:#x}", rela.offset) };
+        let value = match relocation {
+            Relocation::None => continue,
+            Relocation::Relative => {
                 relative_count += 1;
                 base.wrapping_add(rela.addend as usize)
             }
-            R_X86_64_64 => value_of(index).wrapping_add(rela.addend as usize),
-            R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => value_of(index),
-            R_X86_64_IRELATIVE => {
+            Relocation::SymbolPlusAddend => value_of(index).wrapping_add(rela.addend as usize),
+            Relocation::IndirectRelative => {
                 irelative.push((slot, base.wrapping_add(rela.addend as usize)));
                 continue;
             }
-            other => bail!("unsupported relocation type {other} at {:#x}", rela.offset),
         };
         unsafe { *slot = value };
     }
     for (slot, resolver) in irelative {
-        let resolver: extern "C" fn() -> usize = unsafe { std::mem::transmute(resolver) };
-        unsafe { *slot = resolver() };
+        unsafe { *slot = arch::call_resolver(resolver) };
     }
     log!(
         "loader: {} at {base:#x}, {} relocations ({relative_count} relative)",

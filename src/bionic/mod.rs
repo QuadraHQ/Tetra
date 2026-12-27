@@ -6,6 +6,7 @@ mod netdb;
 mod signal;
 mod stdio;
 mod system;
+mod threads;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -49,6 +50,7 @@ fn overrides() -> &'static HashMap<&'static str, usize> {
         fortify::register(&mut table);
         netdb::register(&mut table);
         system::register(&mut table);
+        threads::register(&mut table);
         longdouble::register(&mut table);
         dl::register(&mut table);
         liblog::register(&mut table);

@@ -9,17 +9,16 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 
+use crate::arch::{self, LIBRARY_ENTRY, MANIFEST_URL};
 use crate::loader::FileMap;
 use crate::log;
 use crate::splash::Splash;
 use crate::update;
 
-const MANIFEST_URL: &str = "https://manifest.quadrahq.org/roblox/apk?arch=x86_64";
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const LARGEST_APK: u64 = 1 << 30;
 const LIBRARY: &str = "libroblox.so";
-const LIBRARY_ENTRY: &str = "lib/x86_64/libroblox.so";
 const ASSETS: &str = "assets/";
 const PACKAGE: &str = "com.roblox.client";
 const PACKAGE_MANIFEST: &str = "AndroidManifest.xml";
@@ -162,7 +161,7 @@ impl Pair {
                     split = Some(candidate);
                 }
             }
-            let split = split.as_ref().context("there is no x86_64 Roblox library here; these APKs are for phones. Tetra needs the x86_64 version")?;
+            let split = split.as_ref().with_context(|| format!("there is no {} Roblox library here; these APKs are for another kind of processor", arch::NAME))?;
             ensure!(split.package.version_code == base.package.version_code, "the APKs are from different Roblox versions");
         }
         Ok(Pair { base, split })
@@ -177,7 +176,7 @@ impl Pair {
 
     fn unpack(&self, directory: &Path, progress: &dyn Fn(f32)) -> Result<()> {
         let entries = archive::entries(&self.split.as_ref().unwrap_or(&self.base).content)?;
-        entries.iter().find(|entry| entry.name == LIBRARY_ENTRY).context("the APK has no x86_64 Roblox library")?.unpack_into(directory, LIBRARY)?;
+        entries.iter().find(|entry| entry.name == LIBRARY_ENTRY).with_context(|| format!("the APK has no {} Roblox library", arch::NAME))?.unpack_into(directory, LIBRARY)?;
         let entries = archive::entries(&self.base.content)?;
         let assets: Vec<_> = entries.iter().filter(|entry| entry.name.starts_with(ASSETS) && !entry.name.ends_with('/')).collect();
         ensure!(!assets.is_empty(), "the APK has no Roblox assets");

@@ -1,7 +1,7 @@
 # Tetra
 
-Tetra, formerly Quadra VR, is Quadra's Android runtime. It runs Roblox's x86_64
-Android client in a Linux window, or in a VR headset through OpenXR with WiVRn,
+Tetra, formerly Quadra VR, is Quadra's Android runtime. It runs Roblox's
+Android client on x86_64 and ARM64 Linux, in a Linux window, or in a VR headset through OpenXR with WiVRn,
 SteamVR, or ALVR. It plays on the desktop by default; choose VR with `--vr` or by turning
 on **vr** on the launcher's VR page, which asks you to confirm first. VR is experimental and may be buggy.
 
@@ -10,7 +10,7 @@ black boxes to compare behaviour against, never as source.
 
 ## Quick start
 
-Use x86_64 Linux with Vulkan drivers, SDL3 and a Wayland or X11 session. Install
+Use x86_64 or ARM64 Linux with Vulkan drivers, SDL3 and a Wayland or X11 session. Install
 the newest release with:
 
 ```sh
@@ -20,6 +20,9 @@ curl -fsSL https://raw.githubusercontent.com/QuadraHQ/Tetra/main/install.sh | ba
 It checks the download, puts `tetra` in `~/.local/bin` and asks whether to install
 [Quadra](https://github.com/QuadraHQ/Quadra) as well, using Quadra's own installer. Answer ahead of
 time with `--quadra` or `--no-quadra` after `bash -s --`. Run it again to update.
+
+ARM64 support is new and has only been tested in emulation. It plays on the desktop;
+VR needs an x86_64 computer for now.
 
 To build from this checkout, install Rust nightly, a C compiler, CMake, pkg-config,
 and the SDL3 development package (`SDL3-devel` on Void Linux or
@@ -35,6 +38,9 @@ You can also start the terminal launcher from the checkout with
 stays open with logs, CPU usage across threads, and resident memory. While
 Roblox runs, **Launch** becomes **Stop**. Press `e` to show only problems in the
 logs.
+
+Once Roblox has started you can press `q` or close the terminal, and Roblox keeps
+running. Open `tetra` again to see its status, logs and session time, or to stop it.
 
 Settings are grouped in the sidebar. The selected row explains itself, `•` marks
 a changed value, and `r` restores the default.
@@ -109,9 +115,9 @@ Choose **Install Roblox** in the launcher, or use the command line:
 | Your own APKs | `tetra install Roblox.xapk`, `tetra install base.apk config.x86_64.apk`, or `tetra install folder/` |
 
 Downloads use links from [Quadra's manifest server](https://github.com/QuadraHQ/manifest).
-Your own files can be a single `.apk`, the main APK with its x86_64 split, a folder
-holding them, or an `.xapk`, `.apkm` or `.apks` bundle. They must be the x86_64
-version; most mirrors offer the ARM one for phones first. Both kinds must carry
+Your own files can be a single `.apk`, the main APK with the split for your processor, a folder
+holding them, or an `.xapk`, `.apkm` or `.apks` bundle. They must match your
+processor: `x86_64`, or `arm64-v8a` on ARM64. Both kinds must carry
 Roblox's own signature, so modified APKs are refused.
 
 The version installed last is used and the one before it is kept. If an update causes
@@ -147,7 +153,7 @@ with `TETRA_`. Since 0.4.1, releases carry only the `tetra` binary, so 0.3 insta
 cannot update themselves and need a fresh download.
 
 To publish a release, bump `version` in `Cargo.toml`, then push a matching tag
-such as `v0.4.1`.
+such as `v0.4.2`.
 
 ## Troubleshooting
 

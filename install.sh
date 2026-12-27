@@ -3,7 +3,7 @@ set -euo pipefail
 
 RELEASES_URL=${TETRA_RELEASES_URL:-https://github.com/QuadraHQ/Tetra/releases}
 QUADRA_INSTALLER_URL=${TETRA_QUADRA_INSTALLER_URL:-https://quadrahq.org/install.sh}
-ASSET=tetra-x86_64-linux
+ASSET=
 BIN_HOME=${XDG_BIN_HOME:-$HOME/.local/bin}
 TETRA_PATH=$BIN_HOME/tetra
 
@@ -56,7 +56,11 @@ parse_arguments() {
 }
 
 check_machine() {
-    [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "Tetra only runs on x86_64 Linux, and this is $(uname -sm)."
+    case "$(uname -s) $(uname -m)" in
+        "Linux x86_64") ASSET=tetra-x86_64-linux ;;
+        "Linux aarch64") ASSET=tetra-aarch64-linux ;;
+        *) fail "Tetra only runs on x86_64 and ARM64 Linux, and this is $(uname -sm)." ;;
+    esac
     need curl
     need sha256sum
 }

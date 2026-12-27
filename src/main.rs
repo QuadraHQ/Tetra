@@ -1,7 +1,11 @@
 #![feature(f128)]
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("Tetra runs on x86_64 and ARM64 only");
+
 mod account;
 mod android;
+mod arch;
 mod bionic;
 mod checks;
 mod cookie_store;
@@ -78,6 +82,7 @@ fn launch(library: &Path, check_headset: bool) -> Result<()> {
     if let Some(most) = launcher::live().most_cpu_cores() {
         limit_cpu_cores(most);
     }
+    arch::randomize_stack_guard()?;
     let splash = Splash::start("starting Roblox Android");
     if launcher::is_child() && update::at_launch(&splash) {
         drop(splash);
@@ -125,6 +130,10 @@ fn main() -> Result<()> {
         options::set_fps_limit(options::FpsLimit::parse(&value)?);
     }
     let vr = options::take_vr_choice(&mut args, std::env::var_os("QUADRAHQ_VR_LAUNCHER_CHILD").is_some())?;
+    if vr && !arch::SUPPORTS_VR {
+        log!("vr: warning: VR does not work on {} yet; starting on the desktop", arch::NAME);
+    }
+    let vr = vr && arch::SUPPORTS_VR;
     options::set_vr(vr);
     if vr {
         log!("vr: {}", launcher::VR_WARNING);
