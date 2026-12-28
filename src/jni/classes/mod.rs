@@ -2,6 +2,7 @@ pub mod experience;
 mod fmod;
 mod java_lang;
 mod java_util;
+mod webkit;
 pub mod roblox;
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ fn registry() -> &'static Registry {
         fmod::register(&mut registry);
         java_lang::register(&mut registry);
         java_util::register(&mut registry);
+        webkit::register(&mut registry);
         roblox::register(&mut registry);
         experience::register(&mut registry);
         registry
