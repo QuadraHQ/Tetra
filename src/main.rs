@@ -34,7 +34,6 @@ mod ui_font;
 mod update;
 mod user_settings;
 mod vr_device;
-mod webkit;
 mod window;
 mod xr;
 mod xr_controls;
