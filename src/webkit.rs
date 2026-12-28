@@ -5,7 +5,6 @@ static WEBVIEW: OnceLock<Arc<Mutex<Option<WebViewInstance>>>> = OnceLock::new();
 
 struct WebViewInstance {
     current_url: String,
-    settings_applied: bool,
 }
 
 pub fn init() -> Result<()> {
@@ -73,15 +72,4 @@ pub fn set_mixed_content_mode(_mode: i32) -> Result<()> {
 pub fn set_cache_mode(_mode: i32) -> Result<()> {
     crate::log!("webkit: cache mode set");
     Ok(())
-}
-
-pub fn get_current_url() -> String {
-    if let Some(webview_mutex) = WEBVIEW.get() {
-        if let Ok(webview) = webview_mutex.lock() {
-            if let Some(ref instance) = *webview {
-                return instance.current_url.clone();
-            }
-        }
-    }
-    String::new()
 }
