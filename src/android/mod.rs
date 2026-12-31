@@ -3,6 +3,7 @@ mod assets;
 mod configuration;
 pub mod keycodes;
 pub mod looper;
+pub mod openxr;
 mod text_overlay;
 mod present;
 pub mod vulkan;

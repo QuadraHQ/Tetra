@@ -60,7 +60,9 @@ fn call_native_with_receiver(receiver: Handle, class_path: &str, method: &str, a
 fn load_roblox(library: &Path, splash: &Splash) -> Result<&'static LoadedLibrary> {
     log!("runtime: loading {}", library.display());
     let roblox = loader::load(library, &bionic::resolve)?;
-    if crate::options::vr() {
+    if crate::options::vr() && crate::android::openxr::driven_by_roblox() {
+        log!("vr: this Roblox build drives the headset through OpenXR itself");
+    } else if crate::options::vr() {
         if std::env::var_os("TETRA_EMULATE").is_none()
             && let Err(error) = crate::xr::init()
         {

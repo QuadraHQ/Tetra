@@ -197,7 +197,7 @@ extern "C" fn is_vr_app_build(_service: *const u8) -> bool {
 }
 
 pub fn active() -> bool {
-    INSTALLED.get().is_some()
+    INSTALLED.get().is_some() || (crate::options::vr() && crate::android::openxr::driven_by_roblox())
 }
 
 pub fn activity() -> crate::jni::heap::Handle {

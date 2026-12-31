@@ -71,7 +71,7 @@ pub fn resolve(name: &str) -> Option<usize> {
         return Some(addr);
     }
     let host_name = HOST_RENAMES.iter().find(|(from, _)| *from == name).map_or(name, |(_, to)| to);
-    host_symbol(host_name)
+    crate::android::openxr::resolve(name).or_else(|| host_symbol(host_name))
 }
 
 static REPORTED_MISSING: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
