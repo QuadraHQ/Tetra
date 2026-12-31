@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
@@ -8,7 +7,6 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 
-const DIRECTORY: &str = "translation";
 const RECORD: usize = size_of::<u32>();
 
 struct Library {
@@ -19,15 +17,7 @@ struct Library {
 
 static LIBRARIES: Mutex<Vec<Library>> = Mutex::new(Vec::new());
 
-fn open(name: &str, code: &[u8]) -> Result<(File, Vec<u8>)> {
-    let directory = crate::directories::cache_home().join(crate::directories::NAME).join(DIRECTORY);
-    fs::create_dir_all(&directory)?;
-    let mut hasher = DefaultHasher::new();
-    code.hash(&mut hasher);
-    open_file(&directory.join(format!("{name}-{:016x}", hasher.finish())))
-}
-
-fn open_file(path: &Path) -> Result<(File, Vec<u8>)> {
+fn open(path: &Path) -> Result<(File, Vec<u8>)> {
     let mut known = fs::read(path).unwrap_or_default();
     known.truncate(known.len() / RECORD * RECORD);
     let file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -35,12 +25,11 @@ fn open_file(path: &Path) -> Result<(File, Vec<u8>)> {
     Ok((file, known))
 }
 
-pub fn recall(name: &str, addresses: Range<u64>) -> Vec<u64> {
-    let code = unsafe { std::slice::from_raw_parts(addresses.start as *const u8, (addresses.end - addresses.start) as usize) };
-    let (file, known) = match open(name, code) {
+pub fn recall(path: &Path, addresses: Range<u64>) -> Vec<u64> {
+    let (file, known) = match open(path) {
         Ok(found) => found,
         Err(error) => {
-            crate::log!("translation: what {name} needs will not be remembered ({error:#})");
+            crate::log!("translation: what this library needs will not be remembered ({error:#})");
             return Vec::new();
         }
     };

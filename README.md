@@ -182,9 +182,13 @@ target/release/tetra run --vr
 
 The Quest APK holds its own ARM64 library, so it needs no split. It is kept beside the build from
 Google Play, even when both have the same version number, and the one installed last is used. Run
-`tetra install` to go back to Google Play's. The first start takes over a minute. Later starts are faster because Tetra remembers which code
-to translate in `$XDG_CACHE_HOME/tetra/translation`. Set `TETRA_TRACE_CALLS` to part of a name, such
-as `!xr`, to log matching calls out of the translated code.
+`tetra install` to go back to Google Play's.
+
+The first start takes over a minute while Tetra translates the code it needs. It saves the result in
+`$XDG_CACHE_HOME/tetra/translation`, about 700 MB, so later starts take seconds. The next start or
+two may still translate a little more. You can delete that folder at any time; Tetra makes it again.
+Set `TETRA_TRACE_CALLS` to part of a name, such as `!xr`, to log matching calls out of the
+translated code.
 
 Microlift is GPL-3.0, so a program built with this feature is covered by the GPL. The default build
 does not include it.

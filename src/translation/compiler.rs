@@ -4,15 +4,20 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 use microlift::arch::aarch64::Aarch64;
-use microlift::backend::CraneliftBackend;
-use microlift::core::link::BlockLinkConfig;
+use microlift::backend::{CraneliftBackend, isa_fingerprint};
+use microlift::core::link::{BlockLinkConfig, LinkSite};
 use microlift::core::specialize::Specialization;
 use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, lift_to_code};
 use microlift::cranelift_codegen::settings::{self, Configurable, Flags};
-use microlift::runtime::jit::{JitCompiler, JitRegion};
+use microlift::image::compile::PicCompiler;
+use microlift::runtime::jit::JitRegion;
 use microlift::runtime::{CodeCache, Translation};
 
-use super::{code, history};
+use super::code::{self, Segment};
+use super::digest::{self, Digest};
+use super::history;
+use super::placement::Placement;
+use super::saved::NewRegion;
 use super::thread::RETURN_TO_HOST;
 
 const LINK_ROWS: u32 = 1 << 16;
@@ -22,6 +27,9 @@ const MOST_WAITING: usize = 1 << 10;
 const WORKER_STACK: usize = 64 << 20;
 const LARGEST_REGION: u64 = 16 << 10;
 const LARGEST_UNDESCRIBED_REGION: u64 = 1 << 10;
+const DEPENDENCIES: &str = include_str!("../../Cargo.lock");
+const SAVED_FORMAT: &[u8] = b"microlift image, sources, seal";
+const TRANSLATOR_SOURCE: &str = "github.com/microlift/";
 
 struct Requests {
     waiting: VecDeque<u64>,
@@ -31,7 +39,8 @@ struct Requests {
 }
 
 pub struct Compiler {
-    jit: JitCompiler,
+    compiler: PicCompiler,
+    placement: Placement,
     specialization: Specialization,
     cache: RwLock<CodeCache>,
     requests: Mutex<Requests>,
@@ -43,6 +52,10 @@ pub fn links() -> BlockLinkConfig {
     BlockLinkConfig::new(LINK_ROWS).with_ways(LINK_WAYS)
 }
 
+pub fn translator_packages() -> String {
+    DEPENDENCIES.split("[[package]]").filter(|package| package.contains(TRANSLATOR_SOURCE)).collect()
+}
+
 fn build() -> Result<Compiler> {
     let mut flags = settings::builder();
     for (name, value) in [("is_pic", "true"), ("opt_level", "speed"), ("enable_verifier", "false")] {
@@ -51,7 +64,8 @@ fn build() -> Result<Compiler> {
     let isa = CraneliftBackend::native_isa(Flags::new(flags), &[]).map_err(|error| anyhow!("{error}"))?;
     Ok(Compiler {
         specialization: Specialization::for_isa(&*isa),
-        jit: JitCompiler::new(isa).map_err(|error| anyhow!("{error}"))?,
+        compiler: PicCompiler::new(isa).map_err(|error| anyhow!("{error}"))?,
+        placement: Placement::default(),
         cache: RwLock::new(CodeCache::new()),
         requests: Mutex::new(Requests { waiting: VecDeque::with_capacity(MOST_WAITING), expected: VecDeque::new(), in_progress: HashSet::new(), failures: HashMap::new() }),
         requested: Condvar::new(),
@@ -76,8 +90,13 @@ pub fn shared() -> &'static Compiler {
 }
 
 impl Compiler {
+    pub fn identity(&self, contents: &Digest) -> Digest {
+        let settings = [isa_fingerprint(self.compiler.isa()), self.lifting(0, Vec::new()).codegen_fingerprint()];
+        digest::of_parts(&[SAVED_FORMAT, contents, translator_packages().as_bytes(), settings.map(u64::to_le_bytes).as_flattened()])
+    }
+
     pub fn translation(&self, address: u64) -> Result<Arc<Translation>> {
-        if let Some(found) = self.lookup(address) {
+        if let Some(found) = self.find(address) {
             return Ok(found);
         }
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -101,6 +120,14 @@ impl Compiler {
 
     fn lookup(&self, address: u64) -> Option<Arc<Translation>> {
         self.cache.read().unwrap_or_else(|e| e.into_inner()).lookup(address)
+    }
+
+    fn find(&self, address: u64) -> Option<Arc<Translation>> {
+        self.lookup(address).or_else(|| {
+            let saved = code::segment_containing(address)?.saved.as_ref()?.load(address)?;
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            Some(cache.peek(address).cloned().unwrap_or_else(|| cache.insert(saved)))
+        })
     }
 
     fn work(&self) {
@@ -132,53 +159,63 @@ impl Compiler {
         }
     }
 
-    fn region_around(&self, address: u64) -> Result<Range<u64>> {
-        let segment = code::segment_containing(address).with_context(|| format!("{address:#x} holds no ARM64 code"))?;
-        let Some(function) = segment.function_containing(address) else {
-            return Ok(address..segment.end_of_undescribed_code(address).min(address + LARGEST_UNDESCRIBED_REGION));
-        };
-        let whole = function.end - function.start <= LARGEST_REGION && (address == function.start || self.lookup(function.start).is_none());
-        Ok(if whole { function } else { address..function.end.min(address + LARGEST_REGION) })
+    fn is_compiled(&self, segment: &Segment, address: u64) -> bool {
+        self.lookup(address).is_some() || segment.is_saved(address)
     }
 
-    fn lifting(&self, entry: u64) -> LifterConfig {
+    fn region_around(&self, segment: &Segment, address: u64) -> Range<u64> {
+        let Some(function) = segment.function_containing(address) else {
+            return address..segment.end_of_undescribed_code(address).min(address + LARGEST_UNDESCRIBED_REGION);
+        };
+        let whole = function.end - function.start <= LARGEST_REGION && (address == function.start || !self.is_compiled(segment, function.start));
+        if whole { function } else { address..function.end.min(address + LARGEST_REGION) }
+    }
+
+    fn lifting(&self, slide: u64, resume_points: Vec<u64>) -> LifterConfig {
         LifterConfig {
-            address_mode: AddressMode::Direct,
+            address_mode: AddressMode::Relocated,
+            guest_slide: slide,
             interpreter_fallback: true,
             use_vector_xmm: true,
             specialization: self.specialization,
             atomic128: Atomic128Mode::Native,
             exit_trampoline_address: Some(RETURN_TO_HOST),
+            emit_source_locs: false,
             eliminate_dead_flags: true,
             strict_resume: true,
             block_link: Some(links()),
             link_cells: true,
-            resume_points: vec![entry],
+            resume_points,
             ..Default::default()
         }
     }
 
     fn compile(&self, address: u64) -> Result<Vec<u64>> {
-        if self.lookup(address).is_some() {
+        if self.find(address).is_some() {
             return Ok(Vec::new());
         }
-        let region = self.region_around(address)?;
-        let bytes = unsafe { std::slice::from_raw_parts(region.start as *const u8, (region.end - region.start) as usize) };
-        let config = self.lifting(address);
-        let lifted = lift_to_code::<Aarch64>(bytes, region.start, config).map_err(|error| anyhow!("lifting {address:#x}: {error}"))?;
-        let compiled = self.jit.compile(lifted).map_err(|error| anyhow!("compiling {address:#x}: {error}"))?;
-        let targets = compiled.link_sites.iter().map(|site| site.target).filter(|&target| self.lookup(target).is_none() && code::contains(target)).collect();
+        let segment = code::segment_containing(address).with_context(|| format!("{address:#x} holds no ARM64 code"))?;
+        let slide = segment.slide();
+        let region = self.region_around(segment, address);
+        let bytes = unsafe { std::slice::from_raw_parts(region.start as *const u8, (region.end - region.start) as usize) }.to_vec();
+        let lifted = lift_to_code::<Aarch64>(&bytes, region.start - slide, self.lifting(slide, vec![address - slide])).map_err(|error| anyhow!("lifting {address:#x}: {error}"))?;
+        let compiled = self.compiler.compile(lifted).map_err(|error| anyhow!("compiling {address:#x}: {error}"))?;
+        let link_sites: Vec<_> = compiled.meta.link_sites.iter().map(|site| LinkSite { target: site.target.wrapping_add(slide), kind: site.kind }).collect();
+        let targets = link_sites.iter().map(|site| site.target).filter(|&target| code::segment_containing(target).is_some_and(|segment| !self.is_compiled(segment, target))).collect();
         let translation = Translation::from_owned(
-            compiled.region,
+            self.placement.place(&compiled, slide)?,
             region.start,
-            compiled.resume_points,
-            compiled.covered,
-            compiled.data_dependencies,
-            compiled.link_sites,
+            compiled.meta.resume_points.iter().map(|point| point + slide).collect(),
+            compiled.meta.covered.clone(),
+            compiled.meta.data_dependencies.clone(),
+            link_sites,
             JitRegion::owner(),
         );
         self.cache.write().unwrap_or_else(|e| e.into_inner()).insert(translation);
         history::remember(address);
+        if let Some(saved) = &segment.saved {
+            saved.add(NewRegion::new(compiled, &bytes));
+        }
         Ok(targets)
     }
 }

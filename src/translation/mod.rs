@@ -1,17 +1,24 @@
 mod code;
 mod compiler;
 pub mod conventions;
+mod digest;
 mod exclusive_pairs;
 mod frames;
 mod history;
 mod instructions;
+mod placement;
+mod saved;
 mod thread;
 mod variadic;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use saved::{SavedCode, Shelf};
 
 pub use code::contains;
 pub use instructions::CAPABILITIES;
@@ -23,15 +30,39 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-pub fn add_code(addresses: Range<usize>, unwind_header: Option<usize>) {
+fn add_segment(addresses: Range<usize>, unwind_header: Option<usize>, saved: Option<SavedCode>) {
     ACTIVE.store(true, Ordering::Relaxed);
     let functions = unwind_header.and_then(|header| unsafe { code::FunctionTable::at(header) });
-    code::add(code::Segment { addresses: addresses.start as u64..addresses.end as u64, functions });
+    code::add(code::Segment { addresses: addresses.start as u64..addresses.end as u64, functions, saved });
+}
+
+pub fn add_code(addresses: Range<usize>) {
+    add_segment(addresses, None, None);
 }
 
 pub fn add_library(name: &str, addresses: Range<usize>, unwind_header: Option<usize>) {
-    add_code(addresses.clone(), unwind_header);
-    compiler::shared().expect(history::recall(name, addresses.start as u64..addresses.end as u64));
+    let cache = crate::directories::cache_home().join(crate::directories::NAME).join("translation");
+    add_library_saved_in(&cache.join(name), addresses, unwind_header, saved::FIRST_SAVE_AFTER);
+}
+
+fn add_library_saved_in(directory: &Path, addresses: Range<usize>, unwind_header: Option<usize>, first_save_after: Duration) {
+    let contents = digest::of(unsafe { std::slice::from_raw_parts(addresses.start as *const u8, addresses.len()) });
+    let identity = compiler::shared().identity(&contents);
+    let opened = saved::folder_for(directory, &contents).and_then(|folder| Ok((SavedCode::open(Shelf::new(&folder, identity), code::slide(addresses.start as u64), first_save_after)?, folder)));
+    let (saved, needed) = match opened {
+        Ok((saved, folder)) => {
+            let mut needed = history::recall(&folder.join("needed"), addresses.start as u64..addresses.end as u64);
+            needed.retain(|&address| !saved.holds(address));
+            crate::log!("translation: {} compiled regions are saved, {} are still to be compiled", saved.regions(), needed.len());
+            (Some(saved), needed)
+        }
+        Err(error) => {
+            crate::log!("translation: compiled code will not be saved ({error:#})");
+            (None, Vec::new())
+        }
+    };
+    add_segment(addresses, unwind_header, saved);
+    compiler::shared().expect(needed);
 }
 
 pub fn recover(context: &mut libc::ucontext_t) -> bool {

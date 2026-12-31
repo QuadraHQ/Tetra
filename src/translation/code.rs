@@ -2,6 +2,8 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+use super::saved::SavedCode;
+
 const UNWIND_HEADER_ENCODING: [u8; 4] = [1, 0x1b, 0x03, 0x3b];
 const UNWIND_ROW_SIZE: usize = 8;
 const UNWIND_ROWS_START: usize = 12;
@@ -46,12 +48,27 @@ impl FunctionTable {
     }
 }
 
+const COMPILED_AS_IF_AT: u64 = 1 << 32;
+
+pub fn slide(start: u64) -> u64 {
+    start.wrapping_sub(COMPILED_AS_IF_AT)
+}
+
 pub struct Segment {
     pub addresses: Range<u64>,
     pub functions: Option<FunctionTable>,
+    pub saved: Option<SavedCode>,
 }
 
 impl Segment {
+    pub fn slide(&self) -> u64 {
+        slide(self.addresses.start)
+    }
+
+    pub fn is_saved(&self, address: u64) -> bool {
+        self.saved.as_ref().is_some_and(|saved| saved.holds(address))
+    }
+
     pub fn function_containing(&self, address: u64) -> Option<Range<u64>> {
         self.functions?.function_containing(address)
     }

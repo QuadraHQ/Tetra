@@ -200,7 +200,7 @@ unsafe extern "C" fn mprotect(address: *mut c_void, length: usize, protection: c
 
 fn report_generated_code(address: usize, length: usize) {
     log!("translation: ARM64 code generated while running at {address:#x}, {length:#x} bytes");
-    translation::add_code(address..address + length, None);
+    translation::add_code(address..address + length);
 }
 
 const SAVED_GENERAL: usize = 12;

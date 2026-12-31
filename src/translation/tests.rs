@@ -2,9 +2,10 @@ use std::ffi::{CStr, c_char, c_int, c_long};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
+use super::saved::tests::{Cache, map, runs_from_an_image};
 use super::{compiler, history};
-use crate::directories;
 use crate::loader::{self, LoadedLibrary};
 
 fn library() -> &'static LoadedLibrary {
@@ -173,19 +174,27 @@ const COUNT_AND_JUMP_BACK: [u32; 2] = [0x9100_0463, 0xd61f_0000];
 
 struct CallCounter(usize);
 
-impl CallCounter {
-    fn sharing_one_link_set(count: usize) -> Vec<CallCounter> {
-        crate::crash::install();
-        let spacing = compiler::links().span() as usize;
-        let size = count * spacing;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        let start = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) } as usize;
-        super::add_code(start..start + size, None);
-        let counters: Vec<_> = (0..count).map(|index| CallCounter(start + index * spacing)).collect();
-        counters.iter().for_each(|counter| unsafe { *(counter.0 as *mut [u32; 5]) = COUNT_CALLS });
-        counters
-    }
+fn write_code<const LENGTH: usize>(address: usize, code: [u32; LENGTH]) {
+    unsafe { *(address as *mut [u32; LENGTH]) = code };
+}
 
+fn with_new_and_with_saved_code(count: usize, write_more_code: impl Fn(&[usize]), exercise: impl Fn(&[CallCounter])) {
+    let cache = Cache::new();
+    let spacing = compiler::links().span() as usize;
+    let offsets: Vec<_> = (0..count).map(|index| index * spacing).collect();
+    for is_saved in [false, true] {
+        let start = map(count * spacing);
+        let addresses: Vec<_> = offsets.iter().map(|offset| start + offset).collect();
+        addresses.iter().for_each(|&address| write_code(address, COUNT_CALLS));
+        write_more_code(&addresses);
+        cache.load(start, count * spacing, Duration::from_millis(100));
+        exercise(&addresses.iter().copied().map(CallCounter).collect::<Vec<_>>());
+        assert!(addresses.iter().all(|&address| runs_from_an_image(address) == is_saved));
+        cache.wait_until_saved(&offsets);
+    }
+}
+
+impl CallCounter {
     fn call(&self) -> u32 {
         unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(self.0)() }
     }
@@ -195,12 +204,13 @@ impl CallCounter {
     }
 }
 
-fn jumps_between(away: usize, back: usize) -> extern "C" fn(usize, usize, u64, u64) -> u64 {
-    unsafe {
-        *(away as *mut [u32; 5]) = JUMP_AWAY_UNTIL_DONE;
-        *(back as *mut [u32; 2]) = COUNT_AND_JUMP_BACK;
-        std::mem::transmute(away)
-    }
+fn write_jumps_between(away: usize, back: usize) {
+    write_code(away, JUMP_AWAY_UNTIL_DONE);
+    write_code(back, COUNT_AND_JUMP_BACK);
+}
+
+fn jump_between(away: usize, back: usize) -> u64 {
+    unsafe { std::mem::transmute::<usize, extern "C" fn(usize, usize, u64, u64) -> u64>(away)(away, back, JUMPS_PER_CALL + 1, 0) }
 }
 
 fn work_interrupted_by(handlers: &[CallCounter], signal: c_int, mut work: impl FnMut()) {
@@ -226,22 +236,21 @@ fn work_interrupted_by(handlers: &[CallCounter], signal: c_int, mut work: impl F
 
 #[test]
 fn signal_handlers_written_in_arm64_code_run_while_their_thread_resolves_addresses() {
-    let counters = CallCounter::sharing_one_link_set(24);
-    let (handlers, called) = counters.split_at(8);
-    let mut round = 0;
-    work_interrupted_by(handlers, libc::SIGUSR1, || {
-        round += 1;
-        assert!(called.iter().all(|counter| counter.call() == round));
+    with_new_and_with_saved_code(24, |_| {}, |counters| {
+        let (handlers, called) = counters.split_at(8);
+        let mut round = 0;
+        work_interrupted_by(handlers, libc::SIGUSR1, || {
+            round += 1;
+            assert!(called.iter().all(|counter| counter.call() == round));
+        });
     });
 }
 
 #[test]
 fn signal_handlers_written_in_arm64_code_run_while_their_thread_follows_links() {
-    let counters = CallCounter::sharing_one_link_set(10);
-    let (handlers, [away, back]) = counters.split_at(8) else { unreachable!() };
-    let jumps_between = jumps_between(away.0, back.0);
-    work_interrupted_by(handlers, libc::SIGURG, || {
-        assert_eq!(jumps_between(away.0, back.0, JUMPS_PER_CALL + 1, 0), JUMPS_PER_CALL);
+    with_new_and_with_saved_code(10, |addresses| write_jumps_between(addresses[8], addresses[9]), |counters| {
+        let (handlers, [away, back]) = counters.split_at(8) else { unreachable!() };
+        work_interrupted_by(handlers, libc::SIGURG, || assert_eq!(jump_between(away.0, back.0), JUMPS_PER_CALL));
     });
 }
 
@@ -252,12 +261,16 @@ const COUNT_BEFORE_AND_AFTER_USING_THE_STACK: [u32; 13] = [
 
 #[test]
 fn signal_handlers_written_in_arm64_code_keep_their_stack_when_another_interrupts_them() {
+    let write_more_code = |addresses: &[usize]| {
+        addresses[..2].iter().for_each(|&handler| write_code(handler, COUNT_BEFORE_AND_AFTER_USING_THE_STACK));
+        write_jumps_between(addresses[2], addresses[3]);
+    };
+    with_new_and_with_saved_code(4, write_more_code, |counters| handlers_interrupting_each_other([0, 1, 2, 3].map(|index| counters[index].0)));
+}
+
+fn handlers_interrupting_each_other([first, second, away, back]: [usize; 4]) {
     const ROUNDS: u32 = 200;
-    let counters = CallCounter::sharing_one_link_set(4);
-    let [first, second, away, back] = [0, 1, 2, 3].map(|index| counters[index].0);
-    let jumps_between = jumps_between(away, back);
     let install = |signal: c_int, handler: usize| {
-        unsafe { *(handler as *mut [u32; 13]) = COUNT_BEFORE_AND_AFTER_USING_THE_STACK };
         handle_signal(signal, handler);
         [0, 1].map(|index| unsafe { AtomicU32::from_ptr((handler as *mut u32).add(COUNT_BEFORE_AND_AFTER_USING_THE_STACK.len() + index)) })
     };
@@ -279,7 +292,7 @@ fn signal_handlers_written_in_arm64_code_keep_their_stack_when_another_interrupt
             }
         });
         while !sender.is_finished() {
-            assert_eq!(jumps_between(away, back, JUMPS_PER_CALL + 1, 0), JUMPS_PER_CALL);
+            assert_eq!(jump_between(away, back), JUMPS_PER_CALL);
         }
     });
     assert_eq!(finished(), [ROUNDS; 2]);
@@ -287,18 +300,16 @@ fn signal_handlers_written_in_arm64_code_keep_their_stack_when_another_interrupt
 
 #[test]
 fn what_an_earlier_launch_remembered_is_not_written_again() {
-    let name = format!("remembered-{}", std::process::id());
+    let list = std::env::temp_dir().join(format!("tetra-remembered-{}", std::process::id()));
     let launch = |needed: &[u64]| {
         let start = [0u32; 16].to_vec().leak().as_ptr() as u64;
-        let recalled: Vec<_> = history::recall(&name, start..start + 64).iter().map(|address| address - start).collect();
+        let recalled: Vec<_> = history::recall(&list, start..start + 64).iter().map(|address| address - start).collect();
         needed.iter().for_each(|offset| history::remember(start + offset));
         recalled
     };
     assert_eq!(launch(&[0, 8, 8]), [0; 0]);
     assert_eq!(launch(&[8, 0, 12]), [0, 8]);
     assert_eq!(launch(&[12, 8, 0]), [0, 8, 12]);
-    let directory = directories::cache_home().join(directories::NAME).join("translation");
-    let list = std::fs::read_dir(directory).unwrap().flatten().find(|file| file.file_name().to_string_lossy().starts_with(&name)).unwrap().path();
     let written = std::fs::read(&list).unwrap();
     std::fs::remove_file(list).unwrap();
     assert_eq!(written, [0u32, 8, 12].map(u32::to_le_bytes).concat());

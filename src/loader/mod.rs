@@ -197,7 +197,7 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
         let unwind_header = phdrs.iter().find(|p| p.kind == PT_GNU_EH_FRAME).map(|p| base + p.vaddr as usize);
         for seg in phdrs.iter().filter(|p| p.kind == PT_LOAD && p.flags & PF_X != 0) {
             let start = base + seg.vaddr as usize;
-            crate::translation::add_library(&name, start..start + seg.memsz as usize, unwind_header);
+            crate::translation::add_library(&format!("{name}-{:x}", seg.vaddr), start..start + seg.memsz as usize, unwind_header);
         }
     }
     let _ = ANDROID_ABI.set(instructions.android_abi());
