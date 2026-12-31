@@ -129,7 +129,8 @@ Choose **Install Roblox** in the launcher, or use the command line:
 Downloads use links from [Quadra's manifest server](https://github.com/QuadraHQ/manifest).
 Your own files can be a single `.apk`, the main APK with the split for your processor, a folder
 holding them, or an `.xapk`, `.apkm` or `.apks` bundle. They must match your
-processor: `x86_64`, or `arm64-v8a` on ARM64. Both kinds must carry
+processor: `x86_64`, or `arm64-v8a` on ARM64 and in the
+[ARM64 translation build](#arm64-roblox-on-x86_64). Both kinds must carry
 Roblox's own signature, so modified APKs are refused.
 
 The version installed last is used and the one before it is kept. If an update causes

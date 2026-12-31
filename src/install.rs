@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::arch::{self, LIBRARY_ENTRY, MANIFEST_URL};
+use crate::arch::{self, InstructionSet, MANIFEST_URL};
 use crate::loader::FileMap;
 use crate::log;
 use crate::splash::Splash;
@@ -123,9 +123,14 @@ fn download(offer: &Offer, directory: &Path, splash: &Splash) -> Result<[PathBuf
     Ok(files)
 }
 
+fn library_entry(instructions: InstructionSet) -> String {
+    format!("lib/{}/{LIBRARY}", instructions.android_abi())
+}
+
 struct Apk {
     content: FileMap,
     package: manifest::Package,
+    libraries: Vec<InstructionSet>,
 }
 
 impl Apk {
@@ -135,36 +140,28 @@ impl Apk {
         let xml = entries.iter().find(|entry| entry.name == PACKAGE_MANIFEST).with_context(|| format!("{} is not an APK", path.display()))?;
         let package = manifest::parse(&xml.read(LARGEST_MANIFEST)?).with_context(|| format!("reading {}", path.display()))?;
         ensure!(package.name == PACKAGE, "{} is {}, not Roblox", path.display(), package.name);
-        Ok(Apk { content, package })
-    }
-
-    fn has_library(&self) -> Result<bool> {
-        Ok(archive::entries(&self.content)?.iter().any(|entry| entry.name == LIBRARY_ENTRY))
+        let libraries = InstructionSet::all_that_run_here().filter(|&instructions| entries.iter().any(|entry| entry.name == library_entry(instructions))).collect();
+        Ok(Apk { content, package, libraries })
     }
 }
 
 struct Pair {
     base: Apk,
     split: Option<Apk>,
+    instructions: InstructionSet,
 }
 
 impl Pair {
-    fn from(files: &[PathBuf]) -> Result<Pair> {
-        let apks = files.iter().map(|file| Apk::open(file)).collect::<Result<Vec<_>>>()?;
-        let (splits, mut bases): (Vec<_>, Vec<_>) = apks.into_iter().partition(|apk| apk.package.is_split);
+    fn from(apks: Vec<Apk>) -> Result<Pair> {
+        let (mut splits, mut bases): (Vec<_>, Vec<_>) = apks.into_iter().partition(|apk| apk.package.is_split);
         ensure!(bases.len() < 2, "there is more than one Roblox version here; choose one");
         let base = bases.pop().context("the main Roblox APK is missing; only a split was given")?;
-        let mut split = None;
-        if !base.has_library()? {
-            for candidate in splits {
-                if candidate.has_library()? {
-                    split = Some(candidate);
-                }
-            }
-            let split = split.as_ref().with_context(|| format!("there is no {} Roblox library here; these APKs are for another kind of processor", arch::NAME))?;
-            ensure!(split.package.version_code == base.package.version_code, "the APKs are from different Roblox versions");
-        }
-        Ok(Pair { base, split })
+        let instructions = InstructionSet::all_that_run_here()
+            .find(|instructions| std::iter::once(&base).chain(&splits).any(|apk| apk.libraries.contains(instructions)))
+            .with_context(|| format!("there is no {} Roblox library here; these APKs are for another kind of processor", arch::NAME))?;
+        let split = if base.libraries.contains(&instructions) { None } else { splits.iter().position(|apk| apk.libraries.contains(&instructions)).map(|index| splits.swap_remove(index)) };
+        ensure!(split.as_ref().is_none_or(|split| split.package.version_code == base.package.version_code), "the APKs are from different Roblox versions");
+        Ok(Pair { base, split, instructions })
     }
 
     fn verify(&self) -> Result<()> {
@@ -176,7 +173,7 @@ impl Pair {
 
     fn unpack(&self, directory: &Path, progress: &dyn Fn(f32)) -> Result<()> {
         let entries = archive::entries(&self.split.as_ref().unwrap_or(&self.base).content)?;
-        entries.iter().find(|entry| entry.name == LIBRARY_ENTRY).with_context(|| format!("the APK has no {} Roblox library", arch::NAME))?.unpack_into(directory, LIBRARY)?;
+        entries.iter().find(|entry| entry.name == library_entry(self.instructions)).with_context(|| format!("the APK has no {} Roblox library", self.instructions.android_abi()))?.unpack_into(directory, LIBRARY)?;
         let entries = archive::entries(&self.base.content)?;
         let assets: Vec<_> = entries.iter().filter(|entry| entry.name.starts_with(ASSETS) && !entry.name.ends_with('/')).collect();
         ensure!(!assets.is_empty(), "the APK has no Roblox assets");
@@ -279,7 +276,7 @@ fn install_own(sources: &[PathBuf], splash: &Splash) -> Result<()> {
 
 fn install_files(files: &[PathBuf], root: &Path, partial: &Path, splash: &Splash) -> Result<()> {
     splash.set_status("checking Roblox's signature");
-    let pair = Pair::from(files)?;
+    let pair = Pair::from(files.iter().map(|file| Apk::open(file)).collect::<Result<_>>()?)?;
     pair.verify()?;
     splash.set_progress(VERIFIED);
     splash.set_status("unpacking Roblox");
@@ -342,6 +339,22 @@ mod tests {
         fs::remove_dir_all(root.join("25104")).unwrap();
         assert_eq!(choose(installed_in(&root), true).unwrap().version_code, 24086);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn apk(is_split: bool, libraries: &[InstructionSet]) -> Apk {
+        let content = FileMap::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/install/testdata/signed.apk")).unwrap();
+        let package = manifest::Package { name: PACKAGE.into(), version_code: 25104, is_split };
+        Apk { content, package, libraries: libraries.to_vec() }
+    }
+
+    #[test]
+    fn the_library_comes_from_the_main_apk_or_a_split_and_a_native_one_is_preferred() {
+        let (native, arm64) = (arch::NATIVE, InstructionSet::Arm64);
+        let chosen = |apks| Pair::from(apks).map(|pair| (pair.instructions, pair.split.is_some()));
+        assert_eq!(chosen(vec![apk(false, &[arm64])]).ok(), arm64.runs_here().then_some((arm64, false)));
+        assert_eq!(chosen(vec![apk(false, &[]), apk(true, &[native])]).unwrap(), (native, true));
+        assert_eq!(chosen(vec![apk(true, &[native]), apk(false, &[]), apk(true, &[]), apk(true, &[arm64])]).unwrap(), (native, true));
+        assert!(chosen(vec![apk(false, &[]), apk(true, &[])]).is_err());
     }
 
     #[test]

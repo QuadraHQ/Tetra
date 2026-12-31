@@ -22,6 +22,12 @@ pub enum InstructionSet {
 }
 
 impl InstructionSet {
+    const NATIVE_FIRST: [InstructionSet; 2] = [InstructionSet::X86_64, InstructionSet::Arm64];
+
+    pub fn all_that_run_here() -> impl Iterator<Item = InstructionSet> {
+        InstructionSet::NATIVE_FIRST.into_iter().filter(|instructions| instructions.runs_here())
+    }
+
     pub fn of_elf_machine(machine: u16) -> Option<InstructionSet> {
         match machine {
             62 => Some(InstructionSet::X86_64),

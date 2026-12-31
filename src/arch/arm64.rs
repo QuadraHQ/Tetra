@@ -7,7 +7,6 @@ use super::{InstructionSet, THUNK_SIZE};
 
 pub const NAME: &str = "ARM64";
 pub const NATIVE: InstructionSet = InstructionSet::Arm64;
-pub const LIBRARY_ENTRY: &str = "lib/arm64-v8a/libroblox.so";
 pub const MANIFEST_URL: &str = "https://manifest.quadrahq.org/roblox/apk?arch=arm64";
 pub const RELEASE_ASSET: &str = "tetra-aarch64-linux";
 pub const CHECKSUM_ASSET: &str = "tetra-aarch64-linux.sha256";
