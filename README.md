@@ -167,6 +167,25 @@ cannot update themselves and need a fresh download.
 To publish a release, bump `version` in `Cargo.toml`, then push a matching tag
 such as `v0.4.2`.
 
+## ARM64 Roblox on x86_64
+
+An optional build runs ARM64 Android libraries, such as the Meta Quest build of Roblox, on an
+x86_64 computer. It translates them with [Microlift](https://github.com/microlift/microlift) and is
+experimental.
+
+```sh
+cargo +nightly build --release --locked --features arm64-translation
+target/release/tetra run --vr <folder>/libroblox.so
+```
+
+`<folder>` holds the files from the APK's `lib/arm64-v8a`, with the APK's `assets` folder beside
+them. The first start takes over a minute. Later starts are faster because Tetra remembers which code
+to translate in `$XDG_CACHE_HOME/tetra/translation`. Set `TETRA_TRACE_CALLS` to part of a name, such
+as `!xr`, to log matching calls out of the translated code.
+
+Microlift is GPL-3.0, so a program built with this feature is covered by the GPL. The default build
+does not include it.
+
 ## Troubleshooting
 
 - Runtime logs are in `$XDG_STATE_HOME/tetra/logs/latest.log`, or
