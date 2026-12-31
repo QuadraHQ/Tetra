@@ -211,3 +211,142 @@ __attribute__((naked)) long call_on_stack(long (*callback)(long, long), void *to
 }
 
 int has_atomics(void) { return (getauxval(16) >> 8) & 1; }
+
+enum { GENERAL_REGISTERS = 29, VECTOR_REGISTERS = 32, FIRST_KEPT_GENERAL = 19, FIRST_KEPT_VECTOR = 8, LAST_KEPT_VECTOR = 15 };
+
+struct registers { unsigned long general[GENERAL_REGISTERS], stack_moved, vectors[VECTOR_REGISTERS][2]; };
+
+#define FOR_EACH_GENERAL_REGISTER(instructions) ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,18,19,20,21,22,23,24,25,26,27,28\n" instructions ".endr\n"
+#define FOR_EACH_VECTOR_REGISTER(instructions) ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n" instructions ".endr\n"
+#define SET_REGISTERS_FROM(first) \
+    FOR_EACH_VECTOR_REGISTER("mov x0, #(" first " + 100 + \\n)\n dup v\\n\\().2d, x0\n") \
+    FOR_EACH_GENERAL_REGISTER("mov x\\n, #(" first " + \\n)\n")
+
+__attribute__((naked)) static void set_registers_and_call(void (*called)(void), long times, struct registers *found) {
+    __asm__("stp x29, x30, [sp, #-192]!\n"
+            "mov x29, sp\n"
+            "stp x19, x20, [sp, #16]\n"
+            "stp x21, x22, [sp, #32]\n"
+            "stp x23, x24, [sp, #48]\n"
+            "stp x25, x26, [sp, #64]\n"
+            "stp x27, x28, [sp, #80]\n"
+            "stp d8, d9, [sp, #96]\n"
+            "stp d10, d11, [sp, #112]\n"
+            "stp d12, d13, [sp, #128]\n"
+            "stp d14, d15, [sp, #144]\n"
+            "stp x0, x1, [sp, #160]\n"
+            "str x2, [sp, #176]\n"
+            SET_REGISTERS_FROM("0x4000")
+            "1: ldr x16, [sp, #160]\n"
+            "blr x16\n"
+            "ldr x16, [sp, #168]\n"
+            "sub x16, x16, #1\n"
+            "str x16, [sp, #168]\n"
+            "cbnz x16, 1b\n"
+            "ldr x16, [x29, #176]\n"
+            FOR_EACH_GENERAL_REGISTER("str x\\n, [x16, #(8 * \\n)]\n")
+            "mov x17, sp\n"
+            "sub x17, x29, x17\n"
+            "str x17, [x16, #232]\n"
+            "add x16, x16, #240\n"
+            FOR_EACH_VECTOR_REGISTER("str q\\n, [x16, #(16 * \\n)]\n")
+            "mov sp, x29\n"
+            "ldp d14, d15, [sp, #144]\n"
+            "ldp d12, d13, [sp, #128]\n"
+            "ldp d10, d11, [sp, #112]\n"
+            "ldp d8, d9, [sp, #96]\n"
+            "ldp x27, x28, [sp, #80]\n"
+            "ldp x25, x26, [sp, #64]\n"
+            "ldp x23, x24, [sp, #48]\n"
+            "ldp x21, x22, [sp, #32]\n"
+            "ldp x19, x20, [sp, #16]\n"
+            "ldp x29, x30, [sp], #192\n"
+            "ret");
+}
+
+int registers_lost_by_calling(void (*called)(void), long times, int only_those_every_call_keeps) {
+    struct registers found;
+    set_registers_and_call(called, times, &found);
+    int lost = found.stack_moved != 0;
+    for (int n = only_those_every_call_keeps ? FIRST_KEPT_GENERAL : 0; n < GENERAL_REGISTERS; n++)
+        if (n != 16 && n != 17) lost += found.general[n] != 0x4000 + n;
+    for (int n = 0; n < VECTOR_REGISTERS; n++) {
+        int kept = n >= FIRST_KEPT_VECTOR && n <= LAST_KEPT_VECTOR;
+        if (kept || !only_those_every_call_keeps) lost += found.vectors[n][0] != 0x4000 + 100 + n;
+        if (!only_those_every_call_keeps) lost += found.vectors[n][1] != 0x4000 + 100 + n;
+    }
+    return lost;
+}
+
+__attribute__((naked)) void does_nothing(void) { __asm__("ret"); }
+
+__attribute__((naked)) void reads_the_counter(void) { __asm__("mrs x17, cntvct_el0\n ret"); }
+
+__attribute__((naked)) void asks_the_kernel(void) {
+    __asm__("mov x16, x0\n"
+            "mov x17, x8\n"
+            "mov x8, #178\n"
+            "svc #0\n"
+            "mov x0, x16\n"
+            "mov x8, x17\n"
+            "ret");
+}
+
+__attribute__((naked)) void jumps_back_after_changing_every_register(void) {
+    __asm__("stp x29, x30, [sp, #-272]!\n"
+            "add x0, sp, #16\n"
+            "bl setjmp\n"
+            "cbnz w0, 1f\n"
+            SET_REGISTERS_FROM("0x5000")
+            "add x0, sp, #16\n"
+            "mov x1, #1\n"
+            "bl longjmp\n"
+            "1: ldp x29, x30, [sp], #272\n"
+            "ret");
+}
+
+enum { WORDS_PER_FRAME = 128, FRAMES = 45, FARTHER_THAN_A_REGION_REACHES = 2048 };
+
+static int values_lost_with_frames_below(int frames);
+
+__attribute__((noinline, aligned(FARTHER_THAN_A_REGION_REACHES))) static int values_lost_one_frame_deeper(int frames) {
+    int lost = values_lost_with_frames_below(frames - 1);
+    __asm__ volatile("");
+    return lost;
+}
+
+__attribute__((noinline, aligned(FARTHER_THAN_A_REGION_REACHES))) static int values_lost_with_frames_below(int frames) {
+    volatile long frame[WORDS_PER_FRAME];
+    for (int n = 0; n < WORDS_PER_FRAME; n++) frame[n] = frames * WORDS_PER_FRAME + n;
+    int lost = frames ? values_lost_one_frame_deeper(frames) : registers_lost_by_calling(does_nothing, 200, 0);
+    for (int n = 0; n < WORDS_PER_FRAME; n++) lost += frame[n] != frames * WORDS_PER_FRAME + n;
+    return lost;
+}
+
+static volatile struct { int first_handled, second_handled, running, most_running, values_lost; } handlers;
+
+int times_first_handler_ran(void) { return handlers.first_handled; }
+int times_second_handler_ran(void) { return handlers.second_handled; }
+int most_handlers_running_at_once(void) { return handlers.most_running; }
+int values_lost_inside_handlers(void) { return handlers.values_lost; }
+
+static void handle(volatile int *handled) {
+    int running = ++handlers.running;
+    if (running > handlers.most_running) handlers.most_running = running;
+    handlers.values_lost += values_lost_with_frames_below(FRAMES);
+    handlers.running--;
+    ++*handled;
+}
+
+__attribute__((used)) static void handle_first(void) { handle(&handlers.first_handled); }
+__attribute__((used)) static void handle_second(void) { handle(&handlers.second_handled); }
+
+#define CALL_AND_CHANGE_EVERY_REGISTER(function) \
+    __asm__("stp x29, x30, [sp, #-16]!\n" \
+            "bl " function "\n" \
+            SET_REGISTERS_FROM("0x6000") \
+            "ldp x29, x30, [sp], #16\n" \
+            "ret")
+
+__attribute__((naked)) void first_handler(void) { CALL_AND_CHANGE_EVERY_REGISTER("handle_first"); }
+__attribute__((naked)) void second_handler(void) { CALL_AND_CHANGE_EVERY_REGISTER("handle_second"); }

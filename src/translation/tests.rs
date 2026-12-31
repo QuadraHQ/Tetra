@@ -8,12 +8,13 @@ use super::saved::tests::{Cache, map, runs_from_an_image};
 use super::{compiler, history};
 use crate::loader::{self, LoadedLibrary};
 
+const LIBRARY_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/translation/testdata/boundary.so");
+
 fn library() -> &'static LoadedLibrary {
     static LIBRARY: OnceLock<LoadedLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         crate::crash::install();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/translation/testdata/boundary.so");
-        let library = loader::load(&path, &crate::bionic::resolve).unwrap();
+        let library = loader::load(Path::new(LIBRARY_FILE), &crate::bionic::resolve).unwrap();
         library.run_constructors(|_, _| {});
         library
     })
@@ -296,6 +297,117 @@ fn handlers_interrupting_each_other([first, second, away, back]: [usize; 4]) {
         }
     });
     assert_eq!(finished(), [ROUNDS; 2]);
+}
+
+fn function_at<T: Copy>(address: usize) -> T {
+    assert_eq!(size_of::<T>(), size_of::<usize>());
+    unsafe { std::mem::transmute_copy(&address) }
+}
+
+fn with_new_and_with_saved_copies_of_the_library(exercise: impl Fn(&dyn Fn(&str) -> usize)) {
+    let library = library();
+    let code = library.executable_segment().unwrap();
+    let data = library.data_segments();
+    let end = data.iter().map(|segment| segment.as_ptr_range().end as usize).max().unwrap();
+    let file = std::fs::read(LIBRARY_FILE).unwrap();
+    let cache = Cache::new();
+    for is_saved in [false, true] {
+        let copy = map(end - library.base);
+        let in_copy = |address: usize| address - library.base + copy;
+        let start = in_copy(code.as_ptr() as usize);
+        unsafe {
+            file.as_ptr().copy_to(copy as *mut u8, file.len());
+            code.as_ptr().copy_to(start as *mut u8, code.len());
+            data.iter().for_each(|segment| segment.as_ptr().copy_to(in_copy(segment.as_ptr() as usize) as *mut usize, segment.len()));
+        }
+        cache.load(start, code.len(), Duration::from_millis(100));
+        let address = |name: &str| in_copy(library.symbol(name).unwrap_or_else(|| panic!("the test library has no {name}")));
+        exercise(&address);
+        let checked = address("registers_lost_by_calling");
+        assert_eq!(runs_from_an_image(checked), is_saved);
+        cache.wait_until_saved(&[checked - start]);
+    }
+}
+
+type RegistersLostByCalling = extern "C" fn(called: usize, times: c_long, only_those_every_call_keeps: c_int) -> c_int;
+
+const CALLS: c_long = 200;
+
+#[unsafe(naked)]
+extern "C" fn changes_every_register_that_native_calls_may_change() {
+    std::arch::naked_asm!(
+        "mov rax, -1", "mov rcx, -1", "mov rdx, -1", "mov rsi, -1", "mov rdi, -1", "mov r8, -1", "mov r9, -1", "mov r10, -1", "mov r11, -1",
+        "pcmpeqd xmm0, xmm0", "pcmpeqd xmm1, xmm1", "pcmpeqd xmm2, xmm2", "pcmpeqd xmm3, xmm3", "pcmpeqd xmm4, xmm4", "pcmpeqd xmm5, xmm5", "pcmpeqd xmm6, xmm6", "pcmpeqd xmm7, xmm7",
+        "pcmpeqd xmm8, xmm8", "pcmpeqd xmm9, xmm9", "pcmpeqd xmm10, xmm10", "pcmpeqd xmm11, xmm11", "pcmpeqd xmm12, xmm12", "pcmpeqd xmm13, xmm13", "pcmpeqd xmm14, xmm14", "pcmpeqd xmm15, xmm15",
+        "ret",
+    )
+}
+
+fn assert_no_register_is_lost(address: &dyn Fn(&str) -> usize) {
+    let registers_lost: RegistersLostByCalling = function_at(address("registers_lost_by_calling"));
+    for called in ["does_nothing", "reads_the_counter", "asks_the_kernel"] {
+        assert_eq!(registers_lost(address(called), CALLS, 0), 0, "{called}");
+    }
+    let native = changes_every_register_that_native_calls_may_change as *const () as usize;
+    for called in [address("jumps_back_after_changing_every_register"), native] {
+        assert_eq!(registers_lost(called, CALLS, 1), 0);
+    }
+}
+
+#[test]
+fn arm64_registers_keep_their_values_across_calls_jumps_and_the_kernel() {
+    with_new_and_with_saved_copies_of_the_library(assert_no_register_is_lost);
+}
+
+#[test]
+fn arm64_registers_keep_their_values_when_handlers_interrupt_them_and_each_other() {
+    const ROUNDS: c_int = 2000;
+    with_new_and_with_saved_copies_of_the_library(|address| {
+        let report = |name: &str| function_at::<extern "C" fn() -> c_int>(address(name))();
+        let thread = unsafe { libc::pthread_self() } as usize;
+        handle_signal(libc::SIGIO, address("first_handler"));
+        handle_signal(libc::SIGPWR, address("second_handler"));
+        std::thread::scope(|scope| {
+            let senders = [(libc::SIGIO, address("times_first_handler_ran")), (libc::SIGPWR, address("times_second_handler_ran"))].map(|(signal, times_run)| {
+                scope.spawn(move || {
+                    for round in 1..=ROUNDS {
+                        unsafe { libc::pthread_kill(thread as libc::pthread_t, signal) };
+                        while function_at::<extern "C" fn() -> c_int>(times_run)() < round {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            });
+            while !senders.iter().all(|sender| sender.is_finished()) {
+                assert_no_register_is_lost(address);
+            }
+        });
+        assert_eq!(report("values_lost_inside_handlers"), 0);
+        assert_eq!(report("most_handlers_running_at_once"), 2);
+    });
+}
+
+#[unsafe(naked)]
+extern "C" fn native_registers_lost_by_calling(function: usize) -> u64 {
+    std::arch::naked_asm!(
+        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15", "sub rsp, 8",
+        "mov rbp, 1", "mov rbx, 2", "mov r12, 3", "mov r13, 4", "mov r14, 5", "mov r15, 6",
+        "call rdi",
+        "xor rbp, 1", "xor rbx, 2", "xor r12, 3", "xor r13, 4", "xor r14, 5", "xor r15, 6",
+        "mov rax, rbp", "or rax, rbx", "or rax, r12", "or rax, r13", "or rax, r14", "or rax, r15",
+        "add rsp, 8", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
+        "ret",
+    )
+}
+
+#[test]
+fn native_registers_keep_their_values_when_native_code_calls_arm64_code() {
+    with_new_and_with_saved_copies_of_the_library(|address| {
+        for called in ["does_nothing", "asks_the_kernel", "jumps_back_after_changing_every_register", "first_handler"] {
+            assert_eq!(native_registers_lost_by_calling(address(called)), 0, "{called}");
+        }
+        assert_no_register_is_lost(address);
+    });
 }
 
 #[test]
