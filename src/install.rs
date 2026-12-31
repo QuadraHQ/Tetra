@@ -42,6 +42,7 @@ pub struct Installed {
     pub version_code: u64,
     pub version: String,
     pub library: PathBuf,
+    instructions: InstructionSet,
     installed_at: SystemTime,
 }
 
@@ -64,6 +65,16 @@ fn root() -> PathBuf {
     crate::device::data_dir().join("roblox")
 }
 
+fn directory_name(version_code: u64, instructions: InstructionSet) -> String {
+    if instructions.is_native() { version_code.to_string() } else { format!("{version_code}-{}", instructions.android_abi()) }
+}
+
+fn parse_directory_name(name: &str) -> Option<(u64, InstructionSet)> {
+    let version_code = name.split('-').next()?.parse().ok()?;
+    let instructions = InstructionSet::all_that_run_here().find(|&instructions| directory_name(version_code, instructions) == name)?;
+    Some((version_code, instructions))
+}
+
 fn installed_in(root: &Path) -> Vec<Installed> {
     let mut found: Vec<Installed> = fs::read_dir(root)
         .into_iter()
@@ -72,8 +83,10 @@ fn installed_in(root: &Path) -> Vec<Installed> {
         .filter_map(|entry| {
             let library = entry.path().join(LIBRARY);
             let version_file = entry.path().join(VERSION_FILE);
+            let (version_code, instructions) = parse_directory_name(entry.file_name().to_str()?)?;
             Some(Installed {
-                version_code: entry.file_name().to_str()?.parse().ok()?,
+                version_code,
+                instructions,
                 version: fs::read_to_string(&version_file).ok()?,
                 library: library.is_file().then_some(library)?,
                 installed_at: version_file.metadata().ok()?.modified().ok()?,
@@ -99,7 +112,7 @@ fn choose(installed: Vec<Installed>, use_previous: bool) -> Option<Installed> {
 
 pub fn update_available() -> Result<bool> {
     let offer = latest_offer()?;
-    Ok(current().is_some_and(|installed| offer.version_code > installed.version_code))
+    Ok(current().is_some_and(|installed| installed.instructions.is_native() && offer.version_code > installed.version_code))
 }
 
 fn download(offer: &Offer, directory: &Path, splash: &Splash) -> Result<[PathBuf; 2]> {
@@ -227,7 +240,7 @@ fn remove_if_present(directory: &Path) -> Result<()> {
 
 fn remove_old_versions(root: &Path) -> Result<()> {
     for old in installed_in(root).iter().skip(VERSIONS_KEPT) {
-        remove_if_present(&root.join(old.version_code.to_string()))?;
+        remove_if_present(&root.join(directory_name(old.version_code, old.instructions)))?;
         log!("install: removed Roblox {}", old.version);
     }
     Ok(())
@@ -247,12 +260,12 @@ fn with_partial_directory(work: impl FnOnce(&Path, &Path) -> Result<()>) -> Resu
 fn download_latest(splash: &Splash) -> Result<()> {
     splash.set_status("looking for the latest Roblox");
     let offer = latest_offer()?;
-    if let Some(installed) = current().filter(|installed| installed.version_code >= offer.version_code) {
+    if let Some(installed) = current().filter(|installed| installed.instructions.is_native() && installed.version_code >= offer.version_code) {
         splash.set_status(&format!("Roblox {} is the latest version", installed.version));
         return Ok(());
     }
     with_partial_directory(|root, partial| {
-        if let Some(installed) = installed_in(root).into_iter().find(|installed| installed.version_code == offer.version_code) {
+        if let Some(installed) = installed_in(root).into_iter().find(|installed| installed.instructions.is_native() && installed.version_code == offer.version_code) {
             File::options().write(true).open(installed.library.with_file_name(VERSION_FILE))?.set_modified(SystemTime::now())?;
             splash.set_status(&format!("Roblox {} is in use again", installed.version));
             return Ok(());
@@ -284,7 +297,7 @@ fn install_files(files: &[PathBuf], root: &Path, partial: &Path, splash: &Splash
     let version = crate::device::library_version(&partial.join(LIBRARY)).context("the APK has no Roblox version")?;
     remove_if_present(&partial.join(APKS))?;
     fs::write(partial.join(VERSION_FILE), &version)?;
-    let finished = root.join(pair.base.package.version_code.to_string());
+    let finished = root.join(directory_name(pair.base.package.version_code, pair.instructions));
     remove_if_present(&finished)?;
     fs::rename(partial, &finished).with_context(|| format!("moving Roblox to {}", finished.display()))?;
     remove_old_versions(root)?;
@@ -338,6 +351,17 @@ mod tests {
         assert_eq!(choose(installed_in(&root), true).unwrap().version_code, 25104);
         fs::remove_dir_all(root.join("25104")).unwrap();
         assert_eq!(choose(installed_in(&root), true).unwrap().version_code, 24086);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_translated_build_is_kept_apart_from_the_native_one_with_the_same_number() {
+        let root = std::env::temp_dir().join(format!("tetra-translated-{}", std::process::id()));
+        add_version(&root, "27600", 60);
+        add_version(&root, "27600-arm64-v8a", 0);
+        let found: Vec<_> = installed_in(&root).iter().map(|installed| (installed.version_code, installed.instructions)).collect();
+        let translated = (!InstructionSet::Arm64.is_native() && InstructionSet::Arm64.runs_here()).then_some((27600, InstructionSet::Arm64));
+        assert_eq!(found, translated.into_iter().chain([(27600, arch::NATIVE)]).collect::<Vec<_>>());
         fs::remove_dir_all(&root).unwrap();
     }
 
