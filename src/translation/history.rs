@@ -13,6 +13,7 @@ const RECORD: usize = size_of::<u32>();
 
 struct Library {
     addresses: Range<u64>,
+    remembered: HashSet<u64>,
     file: File,
 }
 
@@ -43,21 +44,23 @@ pub fn recall(name: &str, addresses: Range<u64>) -> Vec<u64> {
             return Vec::new();
         }
     };
-    let mut seen = HashSet::new();
+    let mut remembered = HashSet::new();
     let entries = known
         .as_chunks::<RECORD>()
         .0
         .iter()
         .map(|record| addresses.start + u32::from_le_bytes(*record) as u64)
-        .filter(|entry| entry % 4 == 0 && addresses.contains(entry) && seen.insert(*entry))
+        .filter(|entry| entry % 4 == 0 && addresses.contains(entry) && remembered.insert(*entry))
         .collect();
-    LIBRARIES.lock().unwrap_or_else(|e| e.into_inner()).push(Library { addresses, file });
+    LIBRARIES.lock().unwrap_or_else(|e| e.into_inner()).push(Library { addresses, remembered, file });
     entries
 }
 
 pub fn remember(address: u64) {
     let mut libraries = LIBRARIES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(library) = libraries.iter_mut().find(|library| library.addresses.contains(&address)) {
+    if let Some(library) = libraries.iter_mut().find(|library| library.addresses.contains(&address))
+        && library.remembered.insert(address)
+    {
         let _ = library.file.write_all(&((address - library.addresses.start) as u32).to_le_bytes());
     }
 }

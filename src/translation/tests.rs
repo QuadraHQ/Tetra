@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::compiler;
+use super::{compiler, history};
+use crate::directories;
 use crate::loader::{self, LoadedLibrary};
 
 fn library() -> &'static LoadedLibrary {
@@ -213,6 +214,25 @@ fn signal_handlers_written_in_arm64_code_run_while_their_thread_resolves_address
         }
     });
     assert!(handlers.iter().all(|handler| handler.calls() == SIGNALS_PER_HANDLER));
+}
+
+#[test]
+fn what_an_earlier_launch_remembered_is_not_written_again() {
+    let name = format!("remembered-{}", std::process::id());
+    let launch = |needed: &[u64]| {
+        let start = [0u32; 16].to_vec().leak().as_ptr() as u64;
+        let recalled: Vec<_> = history::recall(&name, start..start + 64).iter().map(|address| address - start).collect();
+        needed.iter().for_each(|offset| history::remember(start + offset));
+        recalled
+    };
+    assert_eq!(launch(&[0, 8, 8]), [0; 0]);
+    assert_eq!(launch(&[8, 0, 12]), [0, 8]);
+    assert_eq!(launch(&[12, 8, 0]), [0, 8, 12]);
+    let directory = directories::cache_home().join(directories::NAME).join("translation");
+    let list = std::fs::read_dir(directory).unwrap().flatten().find(|file| file.file_name().to_string_lossy().starts_with(&name)).unwrap().path();
+    let written = std::fs::read(&list).unwrap();
+    std::fs::remove_file(list).unwrap();
+    assert_eq!(written, [0u32, 8, 12].map(u32::to_le_bytes).concat());
 }
 
 #[test]
