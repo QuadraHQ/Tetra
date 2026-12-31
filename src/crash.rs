@@ -2,7 +2,7 @@ use std::ffi::{c_int, c_void};
 
 use crate::{arch, loader};
 
-const FATAL_SIGNALS: [c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
+pub const FATAL_SIGNALS: [c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
 const LEAVE_SPLASH: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
 const STACK_SLOTS_SCANNED: usize = 4096;
@@ -39,7 +39,7 @@ fn looks_like_code(addr: usize) -> bool {
     loader::region_containing(addr).is_some() || host_symbol_name(addr).is_some_and(|n| !n.contains("!?"))
 }
 
-fn describe(addr: usize) -> String {
+pub fn describe(addr: usize) -> String {
     match loader::region_containing(addr) {
         Some(region) => format!("{addr:#x} ({}+{:#x})", region.name.to_string_lossy(), addr - region.base),
         None => match host_symbol_name(addr) {
@@ -50,6 +50,10 @@ fn describe(addr: usize) -> String {
 }
 
 extern "C" fn on_fatal_signal(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if signal == libc::SIGSEGV && crate::translation::recover(unsafe { &mut *context.cast() }) {
+        return;
+    }
     let context = unsafe { &*(context as *const libc::ucontext_t) };
     let program_counter = arch::program_counter(context);
     let stack_pointer = arch::stack_pointer(context);
@@ -63,6 +67,10 @@ extern "C" fn on_fatal_signal(signal: c_int, info: *mut libc::siginfo_t, context
     unsafe { libc::write(libc::STDERR_FILENO, headline.as_ptr().cast(), headline.len()) };
     let stack_end = current_stack_end().unwrap_or(stack_pointer);
     let mut report = format!("crash: signal {signal} at {} touching {fault:#x}\n", describe(program_counter));
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    for address in crate::translation::backtrace() {
+        report.push_str(&format!("  ARM64 {}\n", describe(address)));
+    }
     let mut return_addresses: Vec<(usize, usize)> = Vec::new();
     let slots = STACK_SLOTS_SCANNED.min(stack_end.saturating_sub(stack_pointer) / 8);
     for depth in 0..slots {
@@ -93,12 +101,22 @@ fn install_alternate_stack() {
     unsafe { libc::sigaltstack(&alternate, std::ptr::null_mut()) };
 }
 
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+fn hold_other_signals(held: &mut libc::sigset_t) {
+    unsafe {
+        libc::sigfillset(held);
+        libc::sigdelset(held, libc::SIGALRM);
+    }
+}
+
 pub fn install() {
     install_alternate_stack();
     for signal in FATAL_SIGNALS {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = on_fatal_signal as *const () as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+        hold_other_signals(&mut action.sa_mask);
         unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
     }
 }

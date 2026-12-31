@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -306,7 +307,7 @@ fn create_data_model(splash: &Splash) -> Result<()> {
         ],
     );
     call_native("NativeGLInterface", "nativeAppBridgeV2InitWithParams", &[init_params])?;
-    if !jni::classes::roblox::wait_for_notification("APP_STARTED", std::time::Duration::from_secs(30)) {
+    if !jni::classes::roblox::wait_for_notification("APP_STARTED", longest_app_start()) {
         bail!("Roblox never reported APP_STARTED");
     }
     if let Err(error) = subscribe_to_experience_launches() {
@@ -317,6 +318,17 @@ fn create_data_model(splash: &Splash) -> Result<()> {
     Ok(())
 }
 
+fn longest_app_start() -> Duration {
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if crate::translation::active() {
+        return LONGEST_TRANSLATED_APP_START;
+    }
+    LONGEST_APP_START
+}
+
+const LONGEST_APP_START: Duration = Duration::from_secs(30);
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+const LONGEST_TRANSLATED_APP_START: Duration = Duration::from_secs(180);
 const LIFECYCLE_CLASS: &str = "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks";
 const MAIN_ACTIVITY: &str = "ActivityNativeMain";
 

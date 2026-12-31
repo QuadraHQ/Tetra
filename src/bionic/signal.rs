@@ -15,11 +15,20 @@ struct BionicSigaction {
 
 const SA_RESTORER: c_int = 0x0400_0000;
 
+fn carries_calls(signal: c_int) -> bool {
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if crate::translation::active() {
+        return signal == libc::SIGSEGV;
+    }
+    let _ = signal;
+    false
+}
+
 fn to_host_set(set: BionicSigset) -> libc::sigset_t {
     let mut host: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe { libc::sigemptyset(&mut host) };
     for signal in 1..=64 {
-        if set & (1 << (signal - 1)) != 0 {
+        if set & (1 << (signal - 1)) != 0 && !carries_calls(signal) {
             unsafe { libc::sigaddset(&mut host, signal) };
         }
     }

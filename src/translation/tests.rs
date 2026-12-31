@@ -1,0 +1,195 @@
+use std::ffi::{CStr, c_char, c_int, c_long};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use crate::loader::{self, LoadedLibrary};
+
+fn library() -> &'static LoadedLibrary {
+    static LIBRARY: OnceLock<LoadedLibrary> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        crate::crash::install();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/translation/testdata/boundary.so");
+        let library = loader::load(&path, &crate::bionic::resolve).unwrap();
+        library.run_constructors(|_, _| {});
+        library
+    })
+}
+
+fn function<T: Copy>(name: &str) -> T {
+    let address = library().symbol(name).unwrap_or_else(|| panic!("the test library has no {name}"));
+    assert_eq!(size_of::<T>(), size_of::<usize>());
+    unsafe { std::mem::transmute_copy(&address) }
+}
+
+type TenIntegers = extern "C" fn(c_long, c_long, c_long, c_long, c_long, c_long, c_long, c_long, c_long, c_long) -> c_long;
+type EightFloats = extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64) -> f64;
+
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct Pair {
+    first: c_long,
+    second: c_long,
+}
+
+#[test]
+fn constructors_run_before_anything_else() {
+    assert_eq!(function::<extern "C" fn() -> c_int>("constructor_result")(), 42);
+}
+
+#[test]
+fn integers_reach_arm64_code_in_registers_and_on_the_stack() {
+    let expected = (1..=10).map(|n| n * n * 1_000_000_007).sum::<c_long>();
+    let [a, b, c, d, e, f, g, h, i, j] = std::array::from_fn(|n| (n as c_long + 1) * 1_000_000_007);
+    assert_eq!(function::<TenIntegers>("weigh_integers")(a, b, c, d, e, f, g, h, i, j), expected);
+}
+
+#[test]
+fn floats_reach_arm64_code_in_registers() {
+    let sum = function::<EightFloats>("weigh_floats")(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+    assert_eq!(sum, (1..=8).map(|n| n as f64 * (n as f64 - 0.5)).sum::<f64>());
+}
+
+#[test]
+fn mixed_arguments_and_paired_results_keep_their_places() {
+    let mix: extern "C" fn(c_int, f32, c_long, f64, u8) -> f32 = function("mix");
+    assert_eq!(mix(-3, 1.5, 1 << 20, 0.25, 200), -4.5 + 262_144.0 + 200.0);
+    let interleave: extern "C" fn(c_long, f64, c_long, f64, c_long, f64, c_long, f64, c_long, f64, c_long, f64, c_long, f64, c_long, f64, c_long) -> f64 = function("interleave");
+    assert_eq!(interleave(1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9), 1.5 + 5.0 + 10.5 + 18.0 + 27.5 + 39.0 + 52.5 + 68.0 + 9.0);
+    let swap: extern "C" fn(c_long, c_long) -> Pair = function("swap");
+    assert_eq!(swap(c_long::MIN, 9), Pair { first: 9, second: c_long::MIN });
+}
+
+#[test]
+fn arm64_code_calls_back_into_native_code() {
+    extern "C" fn weigh(a: c_long, b: c_long, c: c_long, d: c_long, e: c_long, f: c_long, g: c_long, h: c_long, i: c_long, j: c_long) -> c_long {
+        [a, b, c, d, e, f, g, h, i, j].iter().zip(1..).map(|(value, weight)| value * weight).sum()
+    }
+    extern "C" fn blend(a: c_int, b: f64, c: c_int, d: f64) -> f64 {
+        a as f64 * b + c as f64 * d
+    }
+    assert_eq!(function::<extern "C" fn(TenIntegers) -> c_long>("call_with_ten_integers")(weigh), 386);
+    let call: extern "C" fn(extern "C" fn(c_int, f64, c_int, f64) -> f64, f64) -> f64 = function("call_with_floats");
+    assert_eq!(call(blend, 2.0), 32.0);
+}
+
+#[test]
+fn native_code_calls_arm64_callbacks_while_serving_arm64_code() {
+    let sort: extern "C" fn(*mut c_int, usize) = function("sort_descending");
+    let mut values: Vec<c_int> = (0..500).map(|n| n * 7919 % 1009).collect();
+    let mut expected = values.clone();
+    expected.sort_by(|a, b| b.cmp(a));
+    sort(values.as_mut_ptr(), values.len());
+    assert_eq!(values, expected);
+}
+
+#[test]
+fn variadic_calls_and_lists_survive_the_boundary() {
+    for name in ["format_directly", "format_through_list"] {
+        let mut text = [0u8; 128];
+        let format: extern "C" fn(*mut c_char, usize) -> c_int = function(name);
+        let written = format(text.as_mut_ptr().cast(), text.len());
+        let text = CStr::from_bytes_until_nul(&text).unwrap().to_str().unwrap();
+        let start = if name == "format_directly" { "1 two 3.25 4 5 6 7 " } else { "two 3.25 4 5 6 7 8 " };
+        assert_eq!(text, format!("{start}8.5 9 1099511627776 x"), "{name}");
+        assert_eq!(written as usize, text.len());
+    }
+}
+
+#[test]
+fn each_thread_has_its_own_storage_and_result() {
+    assert_eq!(function::<extern "C" fn() -> c_int>("threads_keep_their_own_storage")(), 1);
+    assert_eq!(function::<extern "C" fn() -> c_long>("value_of_a_thread_that_exits_early")(), 100);
+    let workers: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(|| (0..50).all(|_| function::<extern "C" fn() -> c_int>("threads_keep_their_own_storage")() == 1)))
+        .collect();
+    assert!(workers.into_iter().all(|worker| worker.join().unwrap()));
+}
+
+#[test]
+fn long_jumps_restore_the_frame_that_set_them() {
+    assert_eq!(function::<extern "C" fn(c_int) -> c_int>("jumps_out_of_nested_calls")(23), 523);
+}
+
+#[test]
+fn structures_and_system_calls_use_the_arm64_layout() {
+    let path = std::env::temp_dir().join(format!("tetra-translation-{}", std::process::id()));
+    std::fs::write(&path, [7u8; 12345]).unwrap();
+    let text = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let size = function::<extern "C" fn(*const c_char) -> c_long>("size_of_file")(text.as_ptr());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(size, 12345);
+    assert_eq!(function::<extern "C" fn() -> c_long>("raw_and_wrapped_thread_ids_agree")(), 1);
+    assert_eq!(function::<extern "C" fn() -> u64>("waits_for_an_event")(), 0x1234_5678_90ab_cdef);
+}
+
+#[test]
+fn processor_features_and_counters_look_like_arm64() {
+    assert_eq!(function::<extern "C" fn() -> c_int>("has_atomics")(), 1);
+    assert_eq!(function::<extern "C" fn() -> c_int>("counter_moves_forward")(), 1);
+}
+
+#[test]
+fn vector_loops_and_jump_tables_compute_the_same_results() {
+    let values: Vec<f32> = (0..37).map(|n| n as f32 * 0.5).collect();
+    let sum: extern "C" fn(*const f32, c_int) -> f32 = function("sum_of_squares");
+    assert_eq!(sum(values.as_ptr(), 37), values.iter().map(|v| v * v).sum::<f32>());
+    let pick: extern "C" fn(c_int) -> c_int = function("pick");
+    assert_eq!((0..8).map(pick).collect::<Vec<_>>(), [17, 73, -4, 1764, 128, 958, 8, 0]);
+}
+
+#[test]
+fn a_native_signal_handler_written_in_arm64_code_does_not_disturb_what_it_interrupts() {
+    let weigh: TenIntegers = function("weigh_integers");
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = library().symbol("pick").unwrap();
+    unsafe { libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()) };
+    let thread = unsafe { libc::pthread_self() } as usize;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR2) };
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        });
+        let steady = (0..200_000).all(|n| weigh(n, 1, 1, 1, 1, 1, 1, 1, 1, n) == 11 * n + 44);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(steady);
+    });
+}
+
+#[test]
+fn exclusive_pairs_are_atomic_across_threads() {
+    #[repr(align(16))]
+    struct Words([u64; 2]);
+    let mut shared = Words([0, u64::MAX]);
+    let (address, add) = (&raw mut shared as usize, function::<extern "C" fn(usize, c_int)>("add_repeatedly"));
+    std::thread::scope(|scope| {
+        (0..4).for_each(|_| {
+            scope.spawn(move || add(address, 10_000));
+        })
+    });
+    assert_eq!(shared.0, [120_000, u64::MAX - 120_000]);
+    let mut halves = 0x1111_1111_2222_2222u64;
+    assert_eq!(function::<extern "C" fn(*mut u64) -> c_long>("add_to_half_words")(&mut halves), 1);
+    assert_eq!(halves, 0x2222_2222_1111_1111);
+}
+
+#[test]
+fn code_without_unwind_entries_continues_across_regions() {
+    let count: extern "C" fn(c_long) -> c_long = function("runs_past_a_region_without_unwind_entries");
+    assert_eq!(count(5), 1005);
+}
+
+#[test]
+fn calls_from_the_very_top_of_a_small_stack_reach_native_code() {
+    extern "C" fn add(a: c_long, b: c_long) -> c_long {
+        a + b
+    }
+    const PAGE: usize = 4096;
+    let stack = unsafe { libc::mmap(std::ptr::null_mut(), 2 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    assert_eq!(unsafe { libc::mprotect(stack.byte_add(PAGE), PAGE, libc::PROT_NONE) }, 0);
+    let call: extern "C" fn(extern "C" fn(c_long, c_long) -> c_long, *mut libc::c_void) -> c_long = function("call_on_stack");
+    assert_eq!(call(add, unsafe { stack.byte_add(PAGE) }), 42);
+    unsafe { libc::munmap(stack, 2 * PAGE) };
+}

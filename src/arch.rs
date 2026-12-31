@@ -34,11 +34,21 @@ impl InstructionSet {
         self == NATIVE
     }
 
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    pub fn runs_here(self) -> bool {
+        self.is_native() || self == InstructionSet::Arm64
+    }
+
+    #[cfg(not(all(feature = "arm64-translation", target_arch = "x86_64")))]
     pub fn runs_here(self) -> bool {
         self.is_native()
     }
 
     pub unsafe fn call_resolver(self, resolver: usize) -> usize {
+        #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+        if !self.is_native() {
+            return unsafe { crate::translation::call_resolver(resolver) };
+        }
         unsafe { call_resolver(resolver) }
     }
 

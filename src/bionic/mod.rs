@@ -7,6 +7,8 @@ mod signal;
 mod stdio;
 mod system;
 mod threads;
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+pub mod translated;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -67,6 +69,14 @@ const HOST_RENAMES: &[(&str, &str)] = &[
 ];
 
 pub fn resolve(name: &str) -> Option<usize> {
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if crate::translation::active() {
+        return translated::resolve(name, resolve_native);
+    }
+    resolve_native(name)
+}
+
+fn resolve_native(name: &str) -> Option<usize> {
     if let Some(&addr) = overrides().get(name) {
         return Some(addr);
     }

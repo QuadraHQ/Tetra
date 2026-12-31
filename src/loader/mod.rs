@@ -16,6 +16,8 @@ use crate::log;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+const PT_GNU_EH_FRAME: u32 = 0x6474e550;
 const PT_GNU_RELRO: u32 = 0x6474e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -189,6 +191,15 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
         map_segment(&file, base, seg, instructions)?;
     }
 
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if !instructions.is_native() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let unwind_header = phdrs.iter().find(|p| p.kind == PT_GNU_EH_FRAME).map(|p| base + p.vaddr as usize);
+        for seg in phdrs.iter().filter(|p| p.kind == PT_LOAD && p.flags & PF_X != 0) {
+            let start = base + seg.vaddr as usize;
+            crate::translation::add_library(&name, start..start + seg.memsz as usize, unwind_header);
+        }
+    }
     let _ = ANDROID_ABI.set(instructions.android_abi());
 
     let name = CString::new(path.file_name().unwrap_or_default().as_encoded_bytes())?;
