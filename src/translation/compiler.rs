@@ -15,8 +15,8 @@ use microlift::runtime::{CodeCache, Translation};
 use super::{code, history};
 use super::thread::RETURN_TO_HOST;
 
-const LINK_ROWS: u32 = 1 << 14;
-const LINK_WAYS: u32 = 2;
+const LINK_ROWS: u32 = 1 << 16;
+const LINK_WAYS: u32 = 4;
 const THREADS_LEFT_FOR_THE_GAME: usize = 4;
 const MOST_WAITING: usize = 1 << 10;
 const WORKER_STACK: usize = 64 << 20;

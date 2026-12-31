@@ -1,7 +1,9 @@
 use std::ffi::{CStr, c_char, c_int, c_long};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::compiler;
 use crate::loader::{self, LoadedLibrary};
 
 fn library() -> &'static LoadedLibrary {
@@ -156,6 +158,61 @@ fn a_native_signal_handler_written_in_arm64_code_does_not_disturb_what_it_interr
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(steady);
     });
+}
+
+const SIGNALS_PER_HANDLER: u32 = 500;
+const COUNT_CALLS: [u32; 5] = [0x1000_00a1, 0xb940_0022, 0x1100_0440, 0xb900_0020, 0xd65f_03c0];
+
+struct CallCounter(usize);
+
+impl CallCounter {
+    fn sharing_one_link_set(count: usize) -> Vec<CallCounter> {
+        crate::crash::install();
+        let spacing = compiler::links().span() as usize;
+        let size = count * spacing;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        let start = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) } as usize;
+        super::add_code(start..start + size, None);
+        let counters: Vec<_> = (0..count).map(|index| CallCounter(start + index * spacing)).collect();
+        counters.iter().for_each(|counter| unsafe { *(counter.0 as *mut [u32; 5]) = COUNT_CALLS });
+        counters
+    }
+
+    fn call(&self) -> u32 {
+        unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(self.0)() }
+    }
+
+    fn calls(&self) -> u32 {
+        unsafe { AtomicU32::from_ptr((self.0 as *mut u32).add(COUNT_CALLS.len())) }.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn signal_handlers_written_in_arm64_code_run_while_their_thread_resolves_addresses() {
+    let counters = CallCounter::sharing_one_link_set(24);
+    let (handlers, called) = counters.split_at(8);
+    let thread = unsafe { libc::pthread_self() } as usize;
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            for round in 1..=SIGNALS_PER_HANDLER {
+                for handler in handlers {
+                    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                    action.sa_sigaction = handler.0;
+                    unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) };
+                    unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1) };
+                    while handler.calls() < round {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        let mut round = 0;
+        while !sender.is_finished() {
+            round += 1;
+            assert!(called.iter().all(|counter| counter.call() == round));
+        }
+    });
+    assert!(handlers.iter().all(|handler| handler.calls() == SIGNALS_PER_HANDLER));
 }
 
 #[test]
