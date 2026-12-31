@@ -140,12 +140,16 @@ fn vector_loops_and_jump_tables_compute_the_same_results() {
     assert_eq!((0..8).map(pick).collect::<Vec<_>>(), [17, 73, -4, 1764, 128, 958, 8, 0]);
 }
 
+fn handle_signal(signal: c_int, handler: usize) {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+}
+
 #[test]
 fn a_native_signal_handler_written_in_arm64_code_does_not_disturb_what_it_interrupts() {
     let weigh: TenIntegers = function("weigh_integers");
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = library().symbol("pick").unwrap();
-    unsafe { libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()) };
+    handle_signal(libc::SIGUSR2, library().symbol("pick").unwrap());
     let thread = unsafe { libc::pthread_self() } as usize;
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -163,6 +167,9 @@ fn a_native_signal_handler_written_in_arm64_code_does_not_disturb_what_it_interr
 
 const SIGNALS_PER_HANDLER: u32 = 500;
 const COUNT_CALLS: [u32; 5] = [0x1000_00a1, 0xb940_0022, 0x1100_0440, 0xb900_0020, 0xd65f_03c0];
+const JUMPS_PER_CALL: u64 = 1000;
+const JUMP_AWAY_UNTIL_DONE: [u32; 5] = [0xd100_0442, 0xb400_0042, 0xd61f_0020, 0xaa03_03e0, 0xd65f_03c0];
+const COUNT_AND_JUMP_BACK: [u32; 2] = [0x9100_0463, 0xd61f_0000];
 
 struct CallCounter(usize);
 
@@ -188,32 +195,94 @@ impl CallCounter {
     }
 }
 
-#[test]
-fn signal_handlers_written_in_arm64_code_run_while_their_thread_resolves_addresses() {
-    let counters = CallCounter::sharing_one_link_set(24);
-    let (handlers, called) = counters.split_at(8);
+fn jumps_between(away: usize, back: usize) -> extern "C" fn(usize, usize, u64, u64) -> u64 {
+    unsafe {
+        *(away as *mut [u32; 5]) = JUMP_AWAY_UNTIL_DONE;
+        *(back as *mut [u32; 2]) = COUNT_AND_JUMP_BACK;
+        std::mem::transmute(away)
+    }
+}
+
+fn work_interrupted_by(handlers: &[CallCounter], signal: c_int, mut work: impl FnMut()) {
     let thread = unsafe { libc::pthread_self() } as usize;
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
             for round in 1..=SIGNALS_PER_HANDLER {
                 for handler in handlers {
-                    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-                    action.sa_sigaction = handler.0;
-                    unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) };
-                    unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1) };
+                    handle_signal(signal, handler.0);
+                    unsafe { libc::pthread_kill(thread as libc::pthread_t, signal) };
                     while handler.calls() < round {
                         std::thread::yield_now();
                     }
                 }
             }
         });
-        let mut round = 0;
         while !sender.is_finished() {
-            round += 1;
-            assert!(called.iter().all(|counter| counter.call() == round));
+            work();
         }
     });
     assert!(handlers.iter().all(|handler| handler.calls() == SIGNALS_PER_HANDLER));
+}
+
+#[test]
+fn signal_handlers_written_in_arm64_code_run_while_their_thread_resolves_addresses() {
+    let counters = CallCounter::sharing_one_link_set(24);
+    let (handlers, called) = counters.split_at(8);
+    let mut round = 0;
+    work_interrupted_by(handlers, libc::SIGUSR1, || {
+        round += 1;
+        assert!(called.iter().all(|counter| counter.call() == round));
+    });
+}
+
+#[test]
+fn signal_handlers_written_in_arm64_code_run_while_their_thread_follows_links() {
+    let counters = CallCounter::sharing_one_link_set(10);
+    let (handlers, [away, back]) = counters.split_at(8) else { unreachable!() };
+    let jumps_between = jumps_between(away.0, back.0);
+    work_interrupted_by(handlers, libc::SIGURG, || {
+        assert_eq!(jumps_between(away.0, back.0, JUMPS_PER_CALL + 1, 0), JUMPS_PER_CALL);
+    });
+}
+
+const COUNT_BEFORE_AND_AFTER_USING_THE_STACK: [u32; 13] = [
+    0x1000_01a1, 0xb940_0022, 0x1100_0442, 0xb900_0022, 0xf81f_0fe1, 0xd29f_ffe3, 0xd100_0463, 0xb5ff_ffe3, 0xf841_07e1, 0xb940_0422, 0x1100_0442, 0xb900_0422,
+    0xd65f_03c0,
+];
+
+#[test]
+fn signal_handlers_written_in_arm64_code_keep_their_stack_when_another_interrupts_them() {
+    const ROUNDS: u32 = 200;
+    let counters = CallCounter::sharing_one_link_set(4);
+    let [first, second, away, back] = [0, 1, 2, 3].map(|index| counters[index].0);
+    let jumps_between = jumps_between(away, back);
+    let install = |signal: c_int, handler: usize| {
+        unsafe { *(handler as *mut [u32; 13]) = COUNT_BEFORE_AND_AFTER_USING_THE_STACK };
+        handle_signal(signal, handler);
+        [0, 1].map(|index| unsafe { AtomicU32::from_ptr((handler as *mut u32).add(COUNT_BEFORE_AND_AFTER_USING_THE_STACK.len() + index)) })
+    };
+    let [first_started, first_finished] = install(libc::SIGPROF, first);
+    let [_, second_finished] = install(libc::SIGVTALRM, second);
+    let finished = || [first_finished, second_finished].map(|count| count.load(Ordering::Relaxed));
+    let thread = unsafe { libc::pthread_self() } as usize;
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            for round in 1..=ROUNDS {
+                unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGPROF) };
+                while first_started.load(Ordering::Relaxed) < round {
+                    std::hint::spin_loop();
+                }
+                unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGVTALRM) };
+                while finished().iter().sum::<u32>() < 2 * round {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        while !sender.is_finished() {
+            assert_eq!(jumps_between(away, back, JUMPS_PER_CALL + 1, 0), JUMPS_PER_CALL);
+        }
+    });
+    assert_eq!(finished(), [ROUNDS; 2]);
 }
 
 #[test]

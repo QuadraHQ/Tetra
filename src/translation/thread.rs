@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use microlift::arch::aarch64::context::{Aarch64Callbacks, Aarch64RegisterContext};
 use microlift::core::exit::ExitReason;
@@ -17,6 +18,7 @@ pub const RETURN_TO_HOST: u64 = 0xffff_ffff_7e7a_0000;
 const STACK_SIZE: usize = 8 << 20;
 const STACK_GUARD: usize = 64 << 10;
 const SIGNAL_STACK: usize = 256 << 10;
+const SIGNAL_STACK_PER_HANDLER: u64 = 64 << 10;
 const STACK_HEADROOM: usize = 4 << 10;
 const THREAD_BLOCK: usize = 4 << 10;
 const THREAD_POINTER_AT: usize = 1 << 10;
@@ -125,8 +127,16 @@ impl GuestThread {
         CURRENT.get()
     }
 
-    fn signal_stack_top(&self) -> u64 {
-        (self.memory + STACK_GUARD + SIGNAL_STACK) as u64
+    fn stack_for_handler(&self) -> u64 {
+        let top = (self.memory + STACK_GUARD + SIGNAL_STACK) as u64;
+        let interrupted = self.registers.sp;
+        if (self.memory as u64..top).contains(&interrupted) { interrupted - SIGNAL_STACK_PER_HANDLER } else { top }
+    }
+
+    fn set_inside_guest_code(&mut self, inside: bool) {
+        compiler_fence(Ordering::SeqCst);
+        self.inside_guest_code = inside;
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -158,22 +168,25 @@ pub fn backtrace() -> Vec<usize> {
 
 pub unsafe extern "C" fn serve_call_from_host(call: *mut CallFromHost) {
     let thread = GuestThread::current();
-    let GuestThread { registers, inside_guest_code, .. } = unsafe { &mut *thread };
-    let (saved, interrupted) = (*registers, std::mem::replace(inside_guest_code, false));
-    let stack = if interrupted { unsafe { (*thread).signal_stack_top() } } else { saved.sp };
+    let (saved, interrupted) = unsafe { ((*thread).registers, (*thread).inside_guest_code) };
+    let stack = if interrupted { unsafe { (*thread).stack_for_handler() } } else { saved.sp };
+    let registers = unsafe { &mut (*thread).registers };
+    if interrupted {
+        ThreadLinks::detach(registers);
+    }
     unsafe { place_arguments(registers, &*call, stack) };
     unsafe { run(thread) };
-    let GuestThread { registers, inside_guest_code, calls, exit_value, .. } = unsafe { &mut *thread };
+    let GuestThread { registers, calls, exit_value, .. } = unsafe { &mut *thread };
     let call = unsafe { &mut *call };
     call.integers[..2].copy_from_slice(&registers.x[..2]);
     call.vectors[..2].copy_from_slice(&registers.v[..2]);
     *registers = saved;
-    *inside_guest_code = interrupted;
     if *calls == 0
         && let Some(value) = exit_value.take()
     {
         call.integers[0] = value;
     }
+    unsafe { (*thread).set_inside_guest_code(interrupted) };
 }
 
 unsafe fn place_arguments(registers: &mut Aarch64RegisterContext, call: &CallFromHost, stack: u64) {
@@ -191,10 +204,15 @@ unsafe fn place_arguments(registers: &mut Aarch64RegisterContext, call: &CallFro
 unsafe fn run(thread: *mut GuestThread) {
     unsafe {
         (*thread).calls += 1;
+        (*thread).set_inside_guest_code(true);
         while (*thread).registers.pc != RETURN_TO_HOST && (*thread).exit_value.is_none() {
             match find_code(thread) {
                 Some(code) => enter(thread, code),
-                None => call_host(thread),
+                None => {
+                    (*thread).set_inside_guest_code(false);
+                    call_host(thread);
+                    (*thread).set_inside_guest_code(true);
+                }
             }
         }
         (*thread).calls -= 1;
@@ -204,7 +222,8 @@ unsafe fn run(thread: *mut GuestThread) {
 unsafe fn find_code(thread: *mut GuestThread) -> Option<u64> {
     let GuestThread { registers, links, .. } = unsafe { &mut *thread };
     let address = registers.pc;
-    if let Some(row) = links.table().get(address) {
+    let linked = !registers.link_table.is_null();
+    if linked && let Some(row) = links.table().get(address) {
         return Some(row.code);
     }
     if !code::contains(address) {
@@ -212,7 +231,9 @@ unsafe fn find_code(thread: *mut GuestThread) -> Option<u64> {
     }
     match holding_signals(|| compiler::shared().translation(address)) {
         Ok(translation) => {
-            links.publish_at(&translation, address);
+            if linked {
+                links.publish_at(&translation, address);
+            }
             Some(translation.row(address).code)
         }
         Err(error) => super::fail(&format!("could not translate ARM64 code at {}: {error:#}", crate::crash::describe(address as usize))),
@@ -226,12 +247,9 @@ unsafe fn enter(thread: *mut GuestThread, code: u64) {
         let registers = &raw mut (*thread).registers;
         (*registers).control.exit_reason = ExitReason::None as u32;
         (*registers).link_hit = 0;
-        (*thread).inside_guest_code = true;
         code(registers);
         let exit = ExitReason::try_from((*registers).control.exit_reason).unwrap_or(ExitReason::None);
-        let exit = follow_links(exit, &mut *registers).exit;
-        (*thread).inside_guest_code = false;
-        exit
+        follow_links(exit, &mut *registers).exit
     };
     let registers = unsafe { &mut (*thread).registers };
     match exit {
