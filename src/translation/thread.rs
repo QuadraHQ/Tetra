@@ -6,7 +6,8 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use microlift::arch::aarch64::context::{Aarch64Callbacks, Aarch64RegisterContext};
 use microlift::core::exit::ExitReason;
-use microlift::runtime::{ThreadLinks, follow_links};
+use microlift::core::link::BlockLinkEntry;
+use microlift::runtime::{LinkTable, ThreadLinks, Translation};
 
 use super::conventions::{self, Convention};
 use super::frames::{CallFromHost, CallToHost, REGISTER_INTEGERS, VECTORS, tetra_call_host};
@@ -33,7 +34,7 @@ const DEEPEST_BACKTRACE: usize = 48;
 
 pub struct GuestThread {
     pub registers: Aarch64RegisterContext,
-    links: ThreadLinks,
+    links: LinkTable,
     memory: usize,
     inside_guest_code: bool,
     calls: usize,
@@ -106,7 +107,7 @@ impl GuestThread {
                 callbacks: Aarch64Callbacks { handle_syscall: instructions::system_call, interpreter_fallback: instructions::interpret },
                 ..Default::default()
             },
-            links: ThreadLinks::new(compiler::links(), None),
+            links: LinkTable::new(compiler::links()),
             memory,
             inside_guest_code: false,
             calls: 0,
@@ -114,7 +115,7 @@ impl GuestThread {
             exit_value: None,
         });
         let GuestThread { registers, links, .. } = &mut *thread;
-        links.attach(registers);
+        registers.link_table = links.as_mut_ptr();
         let thread = Box::into_raw(thread);
         unsafe { libc::pthread_setspecific(cleanup_key(), thread.cast()) };
         thread
@@ -219,22 +220,31 @@ unsafe fn run(thread: *mut GuestThread) {
     }
 }
 
+fn row_with_entry_from_host(translation: &Translation, address: u64) -> BlockLinkEntry {
+    BlockLinkEntry { reserved: translation.entry as u64, ..translation.row(address) }
+}
+
+fn entry_from_host(row: &BlockLinkEntry) -> u64 {
+    row.reserved
+}
+
 unsafe fn find_code(thread: *mut GuestThread) -> Option<u64> {
     let GuestThread { registers, links, .. } = unsafe { &mut *thread };
     let address = registers.pc;
     let linked = !registers.link_table.is_null();
-    if linked && let Some(row) = links.table().get(address) {
-        return Some(row.code);
+    if linked && let Some(row) = links.get(address) {
+        return Some(entry_from_host(row));
     }
     if !code::contains(address) {
         return None;
     }
     match holding_signals(|| compiler::shared().translation(address)) {
         Ok(translation) => {
+            let row = row_with_entry_from_host(&translation, address);
             if linked {
-                links.publish_at(&translation, address);
+                links.publish(row);
             }
-            Some(translation.row(address).code)
+            Some(entry_from_host(&row))
         }
         Err(error) => super::fail(&format!("could not translate ARM64 code at {}: {error:#}", crate::crash::describe(address as usize))),
     }
@@ -246,10 +256,8 @@ unsafe fn enter(thread: *mut GuestThread, code: u64) {
         let code: unsafe extern "C" fn(*mut Aarch64RegisterContext) = std::mem::transmute(code);
         let registers = &raw mut (*thread).registers;
         (*registers).control.exit_reason = ExitReason::None as u32;
-        (*registers).link_hit = 0;
         code(registers);
-        let exit = ExitReason::try_from((*registers).control.exit_reason).unwrap_or(ExitReason::None);
-        follow_links(exit, &mut *registers).exit
+        ExitReason::try_from((*registers).control.exit_reason).unwrap_or(ExitReason::None)
     };
     let registers = unsafe { &mut (*thread).registers };
     match exit {

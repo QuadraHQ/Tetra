@@ -6,8 +6,11 @@ use anyhow::{Context, Result, anyhow};
 use microlift::arch::aarch64::Aarch64;
 use microlift::backend::{CraneliftBackend, isa_fingerprint};
 use microlift::core::link::{BlockLinkConfig, LinkSite};
+use microlift::core::pin::{PinnedAbi, PinnedReg};
 use microlift::core::specialize::Specialization;
+use microlift::core::split::SplitConfig;
 use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, lift_to_code};
+use microlift::cranelift_codegen::isa::TargetIsa;
 use microlift::cranelift_codegen::settings::{self, Configurable, Flags};
 use microlift::image::compile::PicCompiler;
 use microlift::runtime::jit::JitRegion;
@@ -22,6 +25,9 @@ use super::thread::RETURN_TO_HOST;
 
 const LINK_ROWS: u32 = 1 << 16;
 const LINK_WAYS: u32 = 4;
+const REGISTERS_KEPT_ACROSS_LINKS: [PinnedReg; 2] = [PinnedReg::gpr(0), PinnedReg::gpr(1)];
+const MOST_INSTRUCTIONS_COPIED_PER_ENTRY: u32 = 8;
+const CODE_GENERATION: [(&str, &str); 4] = [("is_pic", "true"), ("opt_level", "speed"), ("enable_verifier", "false"), ("preserve_frame_pointers", "true")];
 const THREADS_LEFT_FOR_THE_GAME: usize = 4;
 const MOST_WAITING: usize = 1 << 10;
 const WORKER_STACK: usize = 64 << 20;
@@ -49,19 +55,28 @@ pub struct Compiler {
 }
 
 pub fn links() -> BlockLinkConfig {
-    BlockLinkConfig::new(LINK_ROWS).with_ways(LINK_WAYS)
+    BlockLinkConfig::new(LINK_ROWS).with_ways(LINK_WAYS).pinned(PinnedAbi::new().with_all(REGISTERS_KEPT_ACROSS_LINKS))
 }
 
 pub fn translator_packages() -> String {
     DEPENDENCIES.split("[[package]]").filter(|package| package.contains(TRANSLATOR_SOURCE)).collect()
 }
 
-fn build() -> Result<Compiler> {
+fn processor(code_generation: &[(&str, &str)]) -> Result<Arc<dyn TargetIsa>> {
     let mut flags = settings::builder();
-    for (name, value) in [("is_pic", "true"), ("opt_level", "speed"), ("enable_verifier", "false")] {
+    for (name, value) in code_generation {
         flags.set(name, value)?;
     }
-    let isa = CraneliftBackend::native_isa(Flags::new(flags), &[]).map_err(|error| anyhow!("{error}"))?;
+    CraneliftBackend::native_isa(Flags::new(flags), &[]).map_err(|error| anyhow!("{error}"))
+}
+
+fn identity_of(processor: &dyn TargetIsa, lifting: &LifterConfig, contents: &Digest) -> Digest {
+    let settings = [isa_fingerprint(processor), lifting.codegen_fingerprint()];
+    digest::of_parts(&[SAVED_FORMAT, contents, translator_packages().as_bytes(), settings.map(u64::to_le_bytes).as_flattened()])
+}
+
+fn build() -> Result<Compiler> {
+    let isa = processor(&CODE_GENERATION)?;
     Ok(Compiler {
         specialization: Specialization::for_isa(&*isa),
         compiler: PicCompiler::new(isa).map_err(|error| anyhow!("{error}"))?,
@@ -91,8 +106,7 @@ pub fn shared() -> &'static Compiler {
 
 impl Compiler {
     pub fn identity(&self, contents: &Digest) -> Digest {
-        let settings = [isa_fingerprint(self.compiler.isa()), self.lifting(0, Vec::new()).codegen_fingerprint()];
-        digest::of_parts(&[SAVED_FORMAT, contents, translator_packages().as_bytes(), settings.map(u64::to_le_bytes).as_flattened()])
+        identity_of(self.compiler.isa(), &self.lifting(0, Vec::new()), contents)
     }
 
     pub fn translation(&self, address: u64) -> Result<Arc<Translation>> {
@@ -186,6 +200,7 @@ impl Compiler {
             block_link: Some(links()),
             link_cells: true,
             resume_points,
+            direct_entries: Some(SplitConfig { max_shared: MOST_INSTRUCTIONS_COPIED_PER_ENTRY }),
             ..Default::default()
         }
     }
@@ -217,5 +232,26 @@ impl Compiler {
             saved.add(NewRegion::new(compiled, &bytes));
         }
         Ok(targets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_compiled_with_other_settings_is_not_mistaken_for_ours() {
+        let compiler = shared();
+        let ours = compiler.identity(&[7; 32]);
+        let others = [
+            LifterConfig { block_link: Some(BlockLinkConfig::new(LINK_ROWS).with_ways(LINK_WAYS)), ..compiler.lifting(0, Vec::new()) },
+            LifterConfig { block_link: Some(links().pinned(PinnedAbi::new().with_all(REGISTERS_KEPT_ACROSS_LINKS.into_iter().rev()))), ..compiler.lifting(0, Vec::new()) },
+            LifterConfig { direct_entries: None, ..compiler.lifting(0, Vec::new()) },
+            LifterConfig { direct_entries: Some(SplitConfig { max_shared: MOST_INSTRUCTIONS_COPIED_PER_ENTRY + 1 }), ..compiler.lifting(0, Vec::new()) },
+        ];
+        assert_eq!(identity_of(compiler.compiler.isa(), &compiler.lifting(1 << 20, vec![4]), &[7; 32]), ours);
+        assert!(others.iter().all(|lifting| identity_of(compiler.compiler.isa(), lifting, &[7; 32]) != ours));
+        let without_frame_pointers = processor(&CODE_GENERATION[..CODE_GENERATION.len() - 1]).unwrap();
+        assert_ne!(identity_of(&*without_frame_pointers, &compiler.lifting(0, Vec::new()), &[7; 32]), ours);
     }
 }

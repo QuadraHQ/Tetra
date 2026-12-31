@@ -185,7 +185,7 @@ Google Play, even when both have the same version number, and the one installed 
 `tetra install` to go back to Google Play's.
 
 The first start takes over a minute while Tetra translates the code it needs. It saves the result in
-`$XDG_CACHE_HOME/tetra/translation`, about 700 MB, so later starts take seconds. The next start or
+`$XDG_CACHE_HOME/tetra/translation`, about 450 MB, so later starts take seconds. The next start or
 two may still translate a little more. You can delete that folder at any time; Tetra makes it again.
 Set `TETRA_TRACE_CALLS` to part of a name, such as `!xr`, to log matching calls out of the
 translated code.
