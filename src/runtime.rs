@@ -183,7 +183,7 @@ fn device_params() -> Handle {
             ("manufacturer", text(device::MANUFACTURER)),
             ("networkType", text(device::NETWORK_TYPE)),
             ("osVersion", text(device::SDK_LEVEL)),
-            ("socModel", text(device::SOC_MODEL)),
+            ("socModel", text(crate::loader::android_abi())),
             ("testDeviceName", text("")),
         ],
     )

@@ -7,11 +7,11 @@ use std::ffi::{CStr, CString, c_void};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::arch::{self, Relocation};
+use crate::arch::{self, InstructionSet, Relocation};
 use crate::log;
 
 const PT_LOAD: u32 = 1;
@@ -100,6 +100,12 @@ pub struct LoadedLibrary {
     init_array: Vec<usize>,
 }
 
+static ANDROID_ABI: OnceLock<&str> = OnceLock::new();
+
+pub fn android_abi() -> &'static str {
+    ANDROID_ABI.get().copied().unwrap_or(arch::NATIVE.android_abi())
+}
+
 pub static LOADED: Mutex<Vec<LoadedRegion>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
@@ -127,12 +133,12 @@ fn read_struct<T: Copy>(data: &[u8], at: usize) -> Result<T> {
     Ok(unsafe { std::ptr::read_unaligned(data[at..].as_ptr().cast()) })
 }
 
-fn protection(flags: u32) -> i32 {
+fn protection(flags: u32, instructions: InstructionSet) -> i32 {
     let mut prot = libc::PROT_READ;
     if flags & PF_W != 0 {
         prot |= libc::PROT_WRITE;
     }
-    if flags & PF_X != 0 {
+    if flags & PF_X != 0 && instructions.is_native() {
         prot |= libc::PROT_EXEC;
     }
     prot
@@ -142,9 +148,12 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let data = FileMap::new(&file).with_context(|| format!("mapping {}", path.display()))?;
     let header: ElfHeader = read_struct(&data, 0)?;
-    if &header.ident[..4] != b"\x7fELF" || header.ident[4] != 2 || header.machine != arch::ELF_MACHINE {
-        bail!("{} is not an {} ELF library", path.display(), arch::NAME);
+    if &header.ident[..4] != b"\x7fELF" || header.ident[4] != 2 {
+        bail!("{} is not a 64-bit ELF library", path.display());
     }
+    let instructions = InstructionSet::of_elf_machine(header.machine)
+        .filter(|instructions| instructions.runs_here())
+        .with_context(|| format!("{} is not an {} ELF library", path.display(), arch::NAME))?;
     let phdrs: Vec<ProgramHeader> = (0..header.phnum as usize)
         .map(|i| read_struct(&data, header.phoff as usize + i * header.phentsize as usize))
         .collect::<Result<_>>()?;
@@ -177,8 +186,10 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
     let base = base as usize;
 
     for seg in phdrs.iter().filter(|p| p.kind == PT_LOAD) {
-        map_segment(&file, base, seg)?;
+        map_segment(&file, base, seg, instructions)?;
     }
+
+    let _ = ANDROID_ABI.set(instructions.android_abi());
 
     let name = CString::new(path.file_name().unwrap_or_default().as_encoded_bytes())?;
     let dynamic = phdrs.iter().find(|p| p.kind == PT_DYNAMIC).context("library has no dynamic section")?;
@@ -236,7 +247,7 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
         let kind = (rela.info & 0xffff_ffff) as u32;
         let index = (rela.info >> 32) as usize;
         let slot = (base + rela.offset as usize) as *mut usize;
-        let Some(relocation) = arch::relocation(kind) else { bail!("unsupported relocation type {kind} at {:#x}", rela.offset) };
+        let Some(relocation) = instructions.relocation(kind) else { bail!("unsupported relocation type {kind} at {:#x}", rela.offset) };
         let value = match relocation {
             Relocation::None => continue,
             Relocation::Relative => {
@@ -252,7 +263,7 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
         unsafe { *slot = value };
     }
     for (slot, resolver) in irelative {
-        unsafe { *slot = arch::call_resolver(resolver) };
+        unsafe { *slot = instructions.call_resolver(resolver) };
     }
     log!(
         "loader: {} at {base:#x}, {} relocations ({relative_count} relative)",
@@ -296,12 +307,12 @@ pub fn load(path: &Path, resolve: &dyn Fn(&str) -> Option<usize>) -> Result<Load
     Ok(library)
 }
 
-fn map_segment(file: &File, base: usize, seg: &ProgramHeader) -> Result<()> {
+fn map_segment(file: &File, base: usize, seg: &ProgramHeader, instructions: InstructionSet) -> Result<()> {
     let start = page_down(base + seg.vaddr as usize);
     let file_end = base + (seg.vaddr + seg.filesz) as usize;
     let mem_end = page_up(base + (seg.vaddr + seg.memsz) as usize);
     let offset = page_down(seg.offset as usize);
-    let prot = protection(seg.flags);
+    let prot = protection(seg.flags, instructions);
     let writable_prot = prot | libc::PROT_WRITE;
     let file_len = page_up(file_end) - start;
     if seg.filesz > 0 {

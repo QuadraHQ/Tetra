@@ -3,11 +3,10 @@ use std::ffi::{c_int, c_void};
 use anyhow::{Result, ensure};
 use libc::ucontext_t;
 
-use super::{Relocation, THUNK_SIZE};
+use super::{InstructionSet, THUNK_SIZE};
 
 pub const NAME: &str = "ARM64";
-pub const ANDROID_ABI: &str = "arm64-v8a";
-pub const ELF_MACHINE: u16 = 183;
+pub const NATIVE: InstructionSet = InstructionSet::Arm64;
 pub const LIBRARY_ENTRY: &str = "lib/arm64-v8a/libroblox.so";
 pub const MANIFEST_URL: &str = "https://manifest.quadrahq.org/roblox/apk?arch=arm64";
 pub const RELEASE_ASSET: &str = "tetra-aarch64-linux";
@@ -39,16 +38,6 @@ struct ResolverArgument {
     size: u64,
     hwcap: u64,
     hwcap2: u64,
-}
-
-pub fn relocation(kind: u32) -> Option<Relocation> {
-    Some(match kind {
-        0 | 256 => Relocation::None,
-        257 | 1025 | 1026 => Relocation::SymbolPlusAddend,
-        1027 => Relocation::Relative,
-        1032 => Relocation::IndirectRelative,
-        _ => return None,
-    })
 }
 
 pub unsafe fn call_resolver(resolver: usize) -> usize {

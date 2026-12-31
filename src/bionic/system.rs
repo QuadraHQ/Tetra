@@ -7,6 +7,8 @@ use crate::{arch, log};
 
 const PROP_VALUE_MAX: usize = 92;
 
+const ABI_PROPERTIES: [&str; 3] = ["ro.product.cpu.abi", "ro.product.cpu.abilist", "ro.product.cpu.abilist64"];
+
 const PROPERTIES: &[(&str, &str)] = &[
     ("ro.build.version.sdk", "34"),
     ("ro.build.version.release", "14"),
@@ -16,9 +18,6 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("ro.product.model", "Tetra"),
     ("ro.product.device", "tetra"),
     ("ro.product.name", "tetra"),
-    ("ro.product.cpu.abi", arch::ANDROID_ABI),
-    ("ro.product.cpu.abilist", arch::ANDROID_ABI),
-    ("ro.product.cpu.abilist64", arch::ANDROID_ABI),
     ("ro.hardware", "quadrahq"),
     ("ro.debuggable", "0"),
     ("ro.kernel.qemu", "0"),
@@ -30,7 +29,11 @@ static ASKED_PROPERTIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn system_property_get(name: *const c_char, value: *mut c_char) -> c_int {
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
-    let found = PROPERTIES.iter().find(|(key, _)| *key == name).map_or("", |(_, v)| v);
+    let found = match PROPERTIES.iter().find(|(key, _)| *key == name) {
+        Some((_, value)) => value,
+        None if ABI_PROPERTIES.contains(&name.as_str()) => crate::loader::android_abi(),
+        None => "",
+    };
     let mut asked = ASKED_PROPERTIES.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&name) {
         log!("bionic: property {name} = {found:?}");
