@@ -176,11 +176,13 @@ experimental.
 
 ```sh
 cargo +nightly build --release --locked --features arm64-translation
-target/release/tetra run --vr <folder>/libroblox.so
+target/release/tetra install <Quest APK>
+target/release/tetra run --vr
 ```
 
-`<folder>` holds the files from the APK's `lib/arm64-v8a`, with the APK's `assets` folder beside
-them. The first start takes over a minute. Later starts are faster because Tetra remembers which code
+The Quest APK holds its own ARM64 library, so it needs no split. It is kept beside the build from
+Google Play, even when both have the same version number, and the one installed last is used. Run
+`tetra install` to go back to Google Play's. The first start takes over a minute. Later starts are faster because Tetra remembers which code
 to translate in `$XDG_CACHE_HOME/tetra/translation`. Set `TETRA_TRACE_CALLS` to part of a name, such
 as `!xr`, to log matching calls out of the translated code.
 
