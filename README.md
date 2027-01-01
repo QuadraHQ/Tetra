@@ -172,7 +172,8 @@ such as `v0.4.2`.
 
 An optional build runs ARM64 Android libraries, such as the Meta Quest build of Roblox, on an
 x86_64 computer. It translates them with [Microlift](https://github.com/microlift/microlift) and is
-experimental.
+experimental. Releases after 0.4.5 carry it as `tetra-x86_64-linux-arm64-translation`, and it updates
+itself to the same kind of build. To build it yourself:
 
 ```sh
 cargo +nightly build --release --locked --features arm64-translation
