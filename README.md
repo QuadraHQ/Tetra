@@ -247,5 +247,4 @@ with `SIGTRAP` immediately after mapping `libroblox.so`.
 
 ## License
 
-MIT, like Quadra. The fonts in `data/mods/fonts` use the SIL Open Font License; each
-folder has its copy.
+See [LICENSE.md](LICENSE.md).
