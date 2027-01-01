@@ -7,6 +7,8 @@ mod signal;
 mod stdio;
 mod system;
 mod threads;
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+pub mod translated;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -67,11 +69,19 @@ const HOST_RENAMES: &[(&str, &str)] = &[
 ];
 
 pub fn resolve(name: &str) -> Option<usize> {
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    if crate::translation::active() {
+        return translated::resolve(name, resolve_native);
+    }
+    resolve_native(name)
+}
+
+fn resolve_native(name: &str) -> Option<usize> {
     if let Some(&addr) = overrides().get(name) {
         return Some(addr);
     }
     let host_name = HOST_RENAMES.iter().find(|(from, _)| *from == name).map_or(name, |(_, to)| to);
-    host_symbol(host_name)
+    crate::android::openxr::resolve(name).or_else(|| host_symbol(host_name))
 }
 
 static REPORTED_MISSING: Mutex<Option<HashSet<usize>>> = Mutex::new(None);

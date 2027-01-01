@@ -24,7 +24,7 @@ unsafe extern "C" fn attributes_init(attributes: *mut u8) -> c_int {
     unsafe { initialize_within(attributes, BIONIC_ATTRIBUTES_SIZE, |host| libc::pthread_attr_init(host)) }
 }
 
-unsafe extern "C" fn attributes_of(thread: libc::pthread_t, attributes: *mut u8) -> c_int {
+pub unsafe extern "C" fn attributes_of(thread: libc::pthread_t, attributes: *mut u8) -> c_int {
     unsafe { initialize_within(attributes, BIONIC_ATTRIBUTES_SIZE, |host| libc::pthread_getattr_np(thread, host)) }
 }
 

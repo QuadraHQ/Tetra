@@ -30,6 +30,8 @@ mod runtime;
 mod settings;
 mod splash;
 mod stubs;
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+mod translation;
 mod ui_font;
 mod update;
 mod user_settings;

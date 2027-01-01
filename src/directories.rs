@@ -24,6 +24,11 @@ pub fn config_home() -> PathBuf {
     home("XDG_CONFIG_HOME", ".config")
 }
 
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+pub fn cache_home() -> PathBuf {
+    home("XDG_CACHE_HOME", ".cache")
+}
+
 fn installed_path(running: PathBuf) -> PathBuf {
     match running.to_str().and_then(|path| path.strip_suffix(REPLACED_MARK)) {
         Some(path) if !running.exists() => PathBuf::from(path),

@@ -129,7 +129,8 @@ Choose **Install Roblox** in the launcher, or use the command line:
 Downloads use links from [Quadra's manifest server](https://github.com/QuadraHQ/manifest).
 Your own files can be a single `.apk`, the main APK with the split for your processor, a folder
 holding them, or an `.xapk`, `.apkm` or `.apks` bundle. They must match your
-processor: `x86_64`, or `arm64-v8a` on ARM64. Both kinds must carry
+processor: `x86_64`, or `arm64-v8a` on ARM64 and in the
+[ARM64 translation build](#arm64-roblox-on-x86_64). Both kinds must carry
 Roblox's own signature, so modified APKs are refused.
 
 The version installed last is used and the one before it is kept. If an update causes
@@ -166,6 +167,32 @@ cannot update themselves and need a fresh download.
 
 To publish a release, bump `version` in `Cargo.toml`, then push a matching tag
 such as `v0.4.2`.
+
+## ARM64 Roblox on x86_64
+
+An optional build runs ARM64 Android libraries, such as the Meta Quest build of Roblox, on an
+x86_64 computer. It translates them with [Microlift](https://github.com/microlift/microlift) and is
+experimental. Releases after 0.4.5 carry it as `tetra-x86_64-linux-arm64-translation`, and it updates
+itself to the same kind of build. To build it yourself:
+
+```sh
+cargo +nightly build --release --locked --features arm64-translation
+target/release/tetra install <Quest APK>
+target/release/tetra run --vr
+```
+
+The Quest APK holds its own ARM64 library, so it needs no split. It is kept beside the build from
+Google Play, even when both have the same version number, and the one installed last is used. Run
+`tetra install` to go back to Google Play's.
+
+The first start takes over a minute while Tetra translates the code it needs. It saves the result in
+`$XDG_CACHE_HOME/tetra/translation`, about 450 MB, so later starts take seconds. The next start or
+two may still translate a little more. You can delete that folder at any time; Tetra makes it again.
+Set `TETRA_TRACE_CALLS` to part of a name, such as `!xr`, to log matching calls out of the
+translated code.
+
+Microlift is GPL-3.0, so a program built with this feature is covered by the GPL. The default build
+does not include it.
 
 ## Troubleshooting
 
@@ -221,5 +248,4 @@ with `SIGTRAP` immediately after mapping `libroblox.so`.
 
 ## License
 
-MIT, like Quadra. The fonts in `data/mods/fonts` use the SIL Open Font License; each
-folder has its copy.
+See [LICENSE.md](LICENSE.md).

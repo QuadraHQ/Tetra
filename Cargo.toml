@@ -4,6 +4,9 @@ version = "0.4.5"
 edition = "2024"
 license = "MIT"
 
+[features]
+arm64-translation = ["dep:microlift"]
+
 [dependencies]
 ab_glyph = "0.2.33"
 anyhow = "1.0.105"
@@ -25,6 +28,9 @@ smallvec = "1.15"
 softbuffer = "0.4.8"
 ureq = "3"
 winit = "0.30"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+microlift = { git = "https://github.com/microlift/microlift", rev = "19324c2a49a1d62ea2e296f8dcc1f4d12a4f8a7d", features = ["runtime"], optional = true }
 
 [build-dependencies]
 naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }

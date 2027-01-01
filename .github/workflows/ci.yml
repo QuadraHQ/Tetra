@@ -2,14 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 jobs:
   check:
     strategy:
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-latest
+          - runner: ubuntu-latest
+            features: arm64-translation
+          - runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     container: debian:testing
     steps:
@@ -19,6 +23,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked --all-targets
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked -- --skip android::aaudio::tests::output_stream_pulls_frames_from_the_data_callback
+        with:
+          key: ${{ matrix.features }}
+      - run: cargo check --locked --all-targets --features '${{ matrix.features }}'
+      - run: cargo clippy --locked --all-targets --features '${{ matrix.features }}' -- -D warnings
+      - run: cargo test --locked --features '${{ matrix.features }}' -- --skip android::aaudio::tests::output_stream_pulls_frames_from_the_data_callback

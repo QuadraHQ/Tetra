@@ -280,6 +280,17 @@ pub struct Vm {
     functions: *const usize,
 }
 
+#[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+fn declare_variadic_lists(table: &[usize]) {
+    use crate::translation::conventions::{self, Convention};
+    let takes_list = |name: &str| name == "NewObjectV" || name.ends_with("MethodV");
+    let lists = names::ENV_SLOTS.iter().zip(table).filter(|(name, _)| takes_list(name));
+    conventions::declare(lists.map(|(name, &function)| {
+        let argument = if name.starts_with("CallNonvirtual") { 4 } else { 3 };
+        (function, Convention::VariadicList { argument })
+    }));
+}
+
 fn env_table() -> Vec<usize> {
     let mut table: Vec<usize> = (0..names::ENV_SLOTS.len())
         .map(|slot| stubs::thunk(unimplemented_env_function as *const () as usize, slot))
@@ -337,6 +348,8 @@ fn env_table() -> Vec<usize> {
     fields::register(&mut set);
     arrays::register(&mut set);
     strings::register(&mut set);
+    #[cfg(all(feature = "arm64-translation", target_arch = "x86_64"))]
+    declare_variadic_lists(&table);
     table
 }
 

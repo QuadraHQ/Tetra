@@ -2,7 +2,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ring::signature::{RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY as RSA_PKCS1_ROBLOX_KEY_SIZE, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
 
-const ROBLOX_CERTIFICATE_SHA256: &str = "44932ea35a17a267372d71b54d1a0cb3da0dca5113e94406ae2fe18090ba1477";
+const PHONE_CERTIFICATE_SHA256: &str = "44932ea35a17a267372d71b54d1a0cb3da0dca5113e94406ae2fe18090ba1477";
+const QUEST_CERTIFICATE_SHA256: &str = "6d13fc84f1fe9d7c94ba5b438b880c60a37788f4ceb4bd52b1222dadd7d26bba";
 
 const END_OF_CENTRAL_DIRECTORY: &[u8] = b"PK\x05\x06";
 const END_RECORD_SIZE: usize = 22;
@@ -134,7 +135,7 @@ fn content_digest(sections: &Sections) -> [u8; 32] {
     Sha256::new().chain_update([0x5a]).chain_update(count.to_le_bytes()).chain_update(digests).finalize().into()
 }
 
-fn verify_signed_by(apk: &[u8], certificate_sha256: &str) -> Result<()> {
+fn verify_signed_by(apk: &[u8], trusted_certificates_sha256: &[&str]) -> Result<()> {
     let sections = sections(apk)?;
     let (scheme, mut signer) = signer(sections.signing_block)?;
     let signed = signer.prefixed()?.0;
@@ -147,7 +148,7 @@ fn verify_signed_by(apk: &[u8], certificate_sha256: &str) -> Result<()> {
     let mut digests = signed_fields.prefixed()?;
     let certificate = signed_fields.prefixed()?.prefixed()?.0;
     let fingerprint: String = Sha256::digest(certificate).iter().map(|byte| format!("{byte:02x}")).collect();
-    ensure!(fingerprint == certificate_sha256, "the APK is not signed by Roblox");
+    ensure!(trusted_certificates_sha256.contains(&fingerprint.as_str()), "the APK is not signed by Roblox");
     let key = public_key(certificate)?;
     ensure!(signer.prefixed()?.0 == key.encoded && signer.0.is_empty(), "the APK's signature names another key");
 
@@ -172,7 +173,7 @@ fn verify_signed_by(apk: &[u8], certificate_sha256: &str) -> Result<()> {
 }
 
 pub fn verify_roblox(apk: &[u8]) -> Result<()> {
-    verify_signed_by(apk, ROBLOX_CERTIFICATE_SHA256)
+    verify_signed_by(apk, &[PHONE_CERTIFICATE_SHA256, QUEST_CERTIFICATE_SHA256])
 }
 
 #[cfg(test)]
@@ -184,7 +185,8 @@ mod tests {
 
     #[test]
     fn an_untouched_apk_from_the_expected_signer_is_accepted() {
-        verify_signed_by(SIGNED, SIGNED_BY.trim()).unwrap();
+        verify_signed_by(SIGNED, &[SIGNED_BY.trim()]).unwrap();
+        verify_signed_by(SIGNED, &[PHONE_CERTIFICATE_SHA256, SIGNED_BY.trim()]).unwrap();
     }
 
     #[test]
@@ -197,8 +199,8 @@ mod tests {
         for at in 0..SIGNED.len() {
             let mut changed = SIGNED.to_vec();
             changed[at] ^= 1;
-            assert!(verify_signed_by(&changed, SIGNED_BY.trim()).is_err(), "byte {at}");
-            assert!(verify_signed_by(&SIGNED[..at], SIGNED_BY.trim()).is_err(), "length {at}");
+            assert!(verify_signed_by(&changed, &[SIGNED_BY.trim()]).is_err(), "byte {at}");
+            assert!(verify_signed_by(&SIGNED[..at], &[SIGNED_BY.trim()]).is_err(), "length {at}");
         }
     }
 }

@@ -25,7 +25,7 @@ pub fn device_static_params() -> Handle {
                 ("deviceSku", string(device::SKU)),
                 ("manufacturer", string(device::MANUFACTURER)),
                 ("osVersion", string(device::SDK_LEVEL)),
-                ("socModel", string(device::SOC_MODEL)),
+                ("socModel", string(crate::loader::android_abi())),
             ],
         ))
     })

@@ -250,6 +250,21 @@ mod tests {
         assert!(parse_release(r#"{"tag_name":"v0.2.0","assets":[]}"#).is_err());
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_update_keeps_or_leaves_out_arm64_translation_like_the_running_build() {
+        let names = ["tetra-x86_64-linux", "tetra-x86_64-linux-arm64-translation"];
+        let assets: Vec<_> = names
+            .iter()
+            .flat_map(|name| [name.to_string(), format!("{name}.sha256")])
+            .map(|name| serde_json::json!({"name": name, "browser_download_url": name}))
+            .collect();
+        let release = parse_release(&serde_json::json!({"tag_name": "v0.2.0", "assets": assets}).to_string()).unwrap();
+        let expected = names[usize::from(cfg!(feature = "arm64-translation"))];
+        assert_eq!(release.binary_url, expected);
+        assert_eq!(release.checksum_url, format!("{expected}.sha256"));
+    }
+
     #[test]
     fn reads_checksum_files() {
         let digest = "a".repeat(64);
