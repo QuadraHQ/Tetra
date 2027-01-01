@@ -6,8 +6,14 @@ use super::{InstructionSet, THUNK_SIZE};
 pub const NAME: &str = "x86_64";
 pub const NATIVE: InstructionSet = InstructionSet::X86_64;
 pub const MANIFEST_URL: &str = "https://manifest.quadrahq.org/roblox/apk?arch=x86_64";
+#[cfg(not(feature = "arm64-translation"))]
 pub const RELEASE_ASSET: &str = "tetra-x86_64-linux";
+#[cfg(not(feature = "arm64-translation"))]
 pub const CHECKSUM_ASSET: &str = "tetra-x86_64-linux.sha256";
+#[cfg(feature = "arm64-translation")]
+pub const RELEASE_ASSET: &str = "tetra-x86_64-linux-arm64-translation";
+#[cfg(feature = "arm64-translation")]
+pub const CHECKSUM_ASSET: &str = "tetra-x86_64-linux-arm64-translation.sha256";
 pub const SUPPORTS_VR: bool = true;
 
 const MOV_RDI_IMM64: [u8; 2] = [0x48, 0xbf];
